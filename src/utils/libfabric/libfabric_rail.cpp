@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <stack>
@@ -596,6 +597,28 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             throw std::runtime_error("fi_ep_bind av failed for rail " + std::to_string(rail_id));
         }
 
+        // Without an EQ the EFA provider abort()s the process on any error in its internal
+        // operations, including a handshake to a peer that has exited. With one, it reports
+        // them here (see pollEventQueue()).
+        if (provider_name == "efa") {
+            struct fi_eq_attr eq_attr = {};
+            eq_attr.wait_obj = FI_WAIT_NONE;
+            ret = fi_eq_open(fabric, &eq_attr, &eq, NULL);
+            if (ret == 0) {
+                ret = fi_ep_bind(endpoint, &eq->fid, 0);
+                if (ret) {
+                    fi_close(&eq->fid);
+                    eq = nullptr;
+                }
+            } else {
+                eq = nullptr;
+            }
+            if (!eq) {
+                NIXL_WARN << "Could not bind an event queue on rail " << rail_id << ": "
+                          << fi_strerror(-ret) << "; provider errors will abort the process";
+            }
+        }
+
         // On runtimes the shm provider cannot serve, disable it so that intra-node
         // transfers stay on the EFA path.
         if (!shmProviderSupportsRuntime(runtime_)) {
@@ -737,6 +760,14 @@ nixlLibfabricRail::cleanup() {
         endpoint = nullptr;
     }
 
+    if (eq) {
+        int ret = fi_close(&eq->fid);
+        if (ret) {
+            NIXL_WARN << "fi_close eq failed for rail " << rail_id << ": " << fi_strerror(-ret);
+        }
+        eq = nullptr;
+    }
+
     // STEP 2: Close CQ after endpoint
     if (cq) {
         NIXL_TRACE << "Closing completion queue for rail " << rail_id;
@@ -852,6 +883,13 @@ nixlLibfabricRail::progressCompletionQueue() {
         }
     }
     // CQ lock released here - completion is now local data
+
+    // Provider errors land in the EQ during the CQ read above. Look when idle, and now and then
+    // when busy, so a burst of completions cannot hold one off for long.
+    if (eq && (ret == -FI_EAGAIN || (eq_poll_tick_.fetch_add(1, std::memory_order_relaxed) &
+                                     kEqPollEvery) == 0)) {
+        pollEventQueue();
+    }
 
     if (ret < 0 && ret != -FI_EAGAIN) {
         NIXL_ERROR << "fi_cq_readfrom returned error " << ret << " on rail " << rail_id << ": "
@@ -1938,6 +1976,67 @@ nixlLibfabricRail::insertAddress(const void *addr,
     }
 
     return NIXL_SUCCESS;
+}
+
+namespace {
+
+// EFA provider error codes (prov/efa/src/efa_errno.h) that mean the remote endpoint is gone or
+// cannot be reached
+bool
+isPeerGoneError(int prov_errno) {
+    switch (prov_errno) {
+    case 8: // REMOTE_ERROR_ABORT: connection reset by the remote peer
+    case 9: // REMOTE_ERROR_BAD_DEST_QPN: the remote QP does not exist
+    case 13: // LOCAL_ERROR_UNRESP_REMOTE: remote no longer responds
+    case 14: // REMOTE_ERROR_UNKNOWN_PEER: remote has no address handle for us
+    case 15: // LOCAL_ERROR_UNREACH_REMOTE: remote never responded
+    case 4113: // PEER_HANDSHAKE: could not post a handshake to the peer
+    case 4124: // ESTABLISHED_RECV_UNRESP
+    case 4126: // UNESTABLISHED_RECV_UNRESP
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+void
+nixlLibfabricRail::pollEventQueue() const {
+    while (true) {
+        uint32_t event = 0;
+        struct fi_eq_entry entry;
+        ssize_t ret = fi_eq_read(eq, &event, &entry, sizeof(entry), 0);
+        if (ret == -FI_EAGAIN) {
+            return;
+        }
+        if (ret != -FI_EAVAIL) {
+            if (ret < 0) {
+                NIXL_WARN << "fi_eq_read failed on rail " << rail_id << ": "
+                          << fi_strerror(static_cast<int>(-ret));
+                return;
+            }
+            continue; // not an error; nothing NIXL listens for
+        }
+        struct fi_eq_err_entry err = {};
+        if (fi_eq_readerr(eq, &err, 0) < 0) {
+            return;
+        }
+        if (isPeerGoneError(err.prov_errno)) {
+            // An internal provider operation (e.g. a handshake trigger) to a peer that has gone
+            // away. The peer is not named; whoever was waiting on it times out or fails.
+            peer_gone_events_.fetch_add(1, std::memory_order_release);
+            NIXL_WARN << "EFA provider could not reach a peer on rail " << rail_id << ": "
+                      << fi_strerror(err.err) << " (EFA prov_errno " << err.prov_errno << ")";
+            continue;
+        }
+        // Anything else is a provider fault NIXL cannot recover from; fail as the provider
+        // would have without an EQ.
+        NIXL_ERROR << "EFA provider internal error on rail " << rail_id << ": "
+                   << fi_strerror(err.err) << " (EFA prov_errno " << err.prov_errno
+                   << "); aborting";
+        std::abort();
+    }
 }
 
 int

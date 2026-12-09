@@ -42,7 +42,10 @@ libfabric_close_test = executable('libfabric_close_test',
         cpp_args: ['-DHAVE_LIBFABRIC'],
         install: true)
 
-test('libfabric_close_test', libfabric_close_test, timeout: 300)
+# The EFA path; SHM in the installed libfabric corrupts memory when both sides remove each
+# other (fixed upstream in b13adfee8)
+test('libfabric_close_test', libfabric_close_test, timeout: 300,
+     env: ['FI_EFA_ENABLE_SHM_TRANSFER=0'])
 
 # Needs two nodes; run by hand (see the file header).
 libfabric_close_2node_test = executable('libfabric_close_2node_test',

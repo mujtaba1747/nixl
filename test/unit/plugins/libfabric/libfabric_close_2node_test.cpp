@@ -29,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 #include "libfabric_backend.h"
 #include "test_utils.h"
@@ -128,6 +129,40 @@ main(int argc, char **argv) {
 
     nixl_exit_on_failure(e->loadRemoteConnInfo(peer, theirs) == NIXL_SUCCESS, "load");
     nixl_exit_on_failure(e->connect(peer) == NIXL_SUCCESS, "connect");
+
+    if (tag.rfind("dead", 0) == 0) {
+        // A closes B, B dies without any teardown, then A reloads B's stale connection info.
+        // The probe's handshake trigger goes to a QP that no longer exists: A must get an error
+        // back, not have the EFA provider abort it.
+        const string dead_marker = dir + "/" + nb + ".dead";
+        if (rank == 0) {
+            sendNotif(e, peer, "hello");
+            waitNotif(e, peer, "hello-back", kStartWait);
+            nixl_exit_on_failure(e->disconnect(peer) == NIXL_SUCCESS, "disconnect");
+            fetch(dead_marker);
+            this_thread::sleep_for(seconds(2)); // let the process and its QPs go
+            auto t0 = steady_clock::now();
+            nixl_status_t st = e->loadRemoteConnInfo(peer, theirs);
+            long ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+            nixl_exit_on_failure(st != NIXL_SUCCESS, "reload of a dead peer succeeded");
+            cout << self << ": reload of the dead peer failed cleanly with status " << st
+                 << " after " << ms << " ms" << endl;
+            delete e;
+            cout << self << " OK" << endl;
+            return 0;
+        }
+        waitNotif(e, peer, "hello", kStartWait);
+        sendNotif(e, peer, "hello-back");
+        auto deadline = steady_clock::now() + kWait;
+        while (e->genNotif(peer, "probe") != NIXL_ERR_REMOTE_DISCONNECT) {
+            nixl_exit_on_failure(steady_clock::now() < deadline, "A never closed us");
+            this_thread::sleep_for(milliseconds(1));
+        }
+        this_thread::sleep_for(milliseconds(500)); // our side of the close finishes
+        publish(dead_marker, "x");
+        cout << self << ": exiting without teardown" << endl;
+        _exit(0);
+    }
 
     if (rank == 0) {
         sendNotif(e, peer, "hello");

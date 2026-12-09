@@ -649,14 +649,17 @@ nixlLibfabricEngine::probePeerRemoved(const std::string &agent_name,
     rail0.watchReceives(dest);
 
     // Drop the probe entry, unless a connection to the peer has taken it over meanwhile
-    auto give_up = [&]() {
+    auto give_up = [&](nixl_status_t result) {
         rail0.unwatchReceives(dest);
         std::lock_guard<std::mutex> lock(connection_state_mutex_);
         if (dest != FI_ADDR_UNSPEC && !connections_.count(agent_name)) {
             rail0.removeAddress(dest);
         }
-        return NIXL_ERR_BACKEND;
+        return result;
     };
+    // The provider reports a failed handshake trigger (the peer has exited) as an unnamed
+    // event. One arriving while we probe is most likely ours; failing on it is safe either way.
+    const uint64_t gone_before = rail0.peerGoneEvents();
 
     const uint64_t probe_addr = nixlLibfabricMailbox::remoteProbeAddr(tomb.addr, mr_virt_addr_);
     const uint64_t zero = 0;
@@ -679,17 +682,22 @@ nixlLibfabricEngine::probePeerRemoved(const std::string &agent_name,
         }
         if (ret != -FI_EAGAIN) {
             NIXL_ERROR << "Close probe of " << agent_name << " failed: " << fi_strerror(-ret);
-            return give_up();
+            return give_up(NIXL_ERR_BACKEND);
         }
         if (!progress_thread_enabled_) {
             rail0.progressCompletionQueue();
+        }
+        if (rail0.peerGoneEvents() != gone_before) {
+            NIXL_ERROR << "Close probe of " << agent_name
+                       << ": the provider could not reach the peer; it appears to have exited";
+            return give_up(NIXL_ERR_REMOTE_DISCONNECT);
         }
         const auto now = Clock::now();
         if (now >= deadline) {
             NIXL_ERROR << "Peer " << agent_name << " still holds our old connection after "
                        << close_probe_timeout_.count()
                        << " ms; not re-adding it, to avoid a provider abort on the peer";
-            return give_up();
+            return give_up(NIXL_ERR_BACKEND);
         }
         if (now - attempt_start >= kProbeRetrigger) {
             // This entry's trigger reached a peer that still held its old entry for us. Swap in a

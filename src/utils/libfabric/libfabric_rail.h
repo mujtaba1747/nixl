@@ -553,6 +553,12 @@ public:
                 uint64_t remote_addr,
                 uint64_t remote_key) const;
 
+    /** Provider events saying a peer could not be reached (from the EQ; peers unnamed). */
+    uint64_t
+    peerGoneEvents() const {
+        return peer_gone_events_.load(std::memory_order_acquire);
+    }
+
     /** Track whether any completion arrives from fi_addr (the close probe's entry). */
     void
     watchReceives(fi_addr_t fi_addr) const;
@@ -633,6 +639,7 @@ private:
     struct fid_domain *domain; // from rail_domains[rail_id]
     struct fid_cq *cq; // from rail_cqs[rail_id]
     struct fid_av *av; // from rail_avs[rail_id]
+    struct fid_eq *eq = nullptr; // provider errors (EFA only), see pollEventQueue()
 
     // Serializes every libfabric call on this rail's endpoint, CQ and AV. The rail opens its
     // domain with FI_THREAD_COMPLETION, under which the provider takes no locks for these
@@ -670,6 +677,13 @@ private:
     mutable std::atomic<int> rx_watch_count_{0};
     void
     noteWatchedReceives(const fi_addr_t *src_addrs, int count) const;
+
+    // EQ: read on idle progress calls and on one busy call in kEqPollEvery + 1
+    static constexpr uint32_t kEqPollEvery = 63;
+    mutable std::atomic<uint32_t> eq_poll_tick_{0};
+    mutable std::atomic<uint64_t> peer_gone_events_{0};
+    void
+    pollEventQueue() const;
 
     // fi_addr_t -> local agent index, indexed directly by fi_addr_t (dense, as the AV is
     // FI_AV_TABLE). Written at connection setup, read on the completion path.
