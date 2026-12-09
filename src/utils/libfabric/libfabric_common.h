@@ -65,11 +65,29 @@ constexpr const char *NIXL_HANDSHAKE_TAG_V1_IDX = "idx";
 constexpr const char *NIXL_HANDSHAKE_TAG_NAME = "name";
 constexpr const char *NIXL_HANDSHAKE_TAG_HAS_CONN = "has_conn";
 constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
+// Sender's close mailbox (protocol version 3): where the receiver can RDMA-read the sender's
+// state word for this connection. See libfabric_mailbox.h.
+constexpr const char *NIXL_HANDSHAKE_TAG_MBX_ADDR = "mbx_addr";
+constexpr const char *NIXL_HANDSHAKE_TAG_MBX_KEY = "mbx_key";
+constexpr const char *NIXL_HANDSHAKE_TAG_MBX_SLOT = "mbx_slot";
+constexpr const char *NIXL_HANDSHAKE_TAG_MBX_GEN = "mbx_gen";
+
+// CLOSE / CLOSE_ACK SerDes tag names
+constexpr const char *NIXL_CLOSE_TAG_NAME = "name"; // sender's agent name
+constexpr const char *NIXL_CLOSE_TAG_GEN = "gen"; // sender's mailbox gen for this connection
+
+// Close exchange defaults (backend params override them)
+#define NIXL_LIBFABRIC_DEFAULT_CLOSE_TIMEOUT_MS 5000
+#define NIXL_LIBFABRIC_DEFAULT_CLOSE_PROBE_TIMEOUT_MS 5000
+#define NIXL_LIBFABRIC_DEFAULT_CLOSE_MAILBOX_SLOTS 16384
+// Max mailbox slots: CLOSE_REQ carries the slot in the 16-bit XFER_ID field of imm_data
+#define NIXL_LIBFABRIC_MAX_CLOSE_MAILBOX_SLOTS 65536
 
 // Wire-protocol version of the libfabric plugin, exchanged in the handshake. Bump it on any
 // incompatible imm_data or control-message change. 1: 8-bit agent index in imm_data (sends
 // "idx", no "ver"). 2: senders are resolved from the completion's source address.
-#define NIXL_LIBFABRIC_PROTO_VERSION 2u
+// 3: close exchange (CLOSE, CLOSE_ACK, CLOSE_REQ) and the close mailbox in the handshake.
+#define NIXL_LIBFABRIC_PROTO_VERSION 3u
 
 // The immediate data associated with an RDMA operation is 32 bits and is divided as follows:
 // | 4-bit MSG TYPE flag | 8-bit RESERVED | 16-bit XFER_ID | 4-bit SEQ_ID |
@@ -101,6 +119,13 @@ constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
 // to a peer's fresh handshake. Carries protocol version, sender name, and
 // optionally connection info. See libfabric_handshake.cpp for wire-format details.
 #define NIXL_LIBFABRIC_MSG_HANDSHAKE 8
+// Close exchange (protocol version 3), see libfabric_close.cpp.
+// CLOSE and CLOSE_ACK are two-sided sends on rail 0.
+#define NIXL_LIBFABRIC_MSG_CLOSE 3
+#define NIXL_LIBFABRIC_MSG_CLOSE_ACK 5
+// CLOSE_REQ is an RDMA write with immediate data into the peer's mailbox doorbell, so it carries
+// no EFA message id. imm_data: | 4-bit type | 8-bit gen high | 16-bit slot | 4-bit gen low |
+#define NIXL_LIBFABRIC_MSG_CLOSE_REQ 6
 
 // Single-operation immediate data extraction (no intermediate shifts)
 #define NIXL_GET_MSG_TYPE_FROM_IMM(data) ((data) & NIXL_MSG_TYPE_MASK)
@@ -113,6 +138,25 @@ constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
     (((uint64_t)(msg_type) & NIXL_MSG_TYPE_MASK) |                       \
      (((uint64_t)(xfer_id) & NIXL_XFER_ID_MASK) << NIXL_XFER_ID_SHIFT) | \
      (((uint64_t)(seq_id) & NIXL_SEQ_ID_MASK) << NIXL_SEQ_ID_SHIFT))
+
+// CLOSE_REQ immediate data: the slot goes in XFER_ID, the low 12 bits of the gen go in
+// RESERVED (high 8) and SEQ_ID (low 4). The receiver compares only those 12 bits.
+#define NIXL_CLOSE_REQ_GEN_MASK 0xFFFU
+inline uint64_t
+nixlMakeCloseReqImm(uint32_t slot, uint32_t gen) {
+    const uint32_t g = gen & NIXL_CLOSE_REQ_GEN_MASK;
+    return ((uint64_t)NIXL_LIBFABRIC_MSG_CLOSE_REQ & NIXL_MSG_TYPE_MASK) |
+        (((uint64_t)(g >> NIXL_SEQ_ID_BITS) & NIXL_IMM_RESERVED_MASK) << NIXL_IMM_RESERVED_SHIFT) |
+        (((uint64_t)slot & NIXL_XFER_ID_MASK) << NIXL_XFER_ID_SHIFT) |
+        (((uint64_t)g & NIXL_SEQ_ID_MASK) << NIXL_SEQ_ID_SHIFT);
+}
+
+inline void
+nixlParseCloseReqImm(uint64_t imm, uint32_t &slot, uint32_t &gen_low) {
+    slot = static_cast<uint32_t>(NIXL_GET_XFER_ID_FROM_IMM(imm));
+    gen_low = static_cast<uint32_t>((NIXL_GET_IMM_RESERVED(imm) << NIXL_SEQ_ID_BITS) |
+                                    NIXL_GET_SEQ_ID_FROM_IMM(imm));
+}
 
 #define NIXL_LIBFABRIC_CQ_BATCH_SIZE 16
 

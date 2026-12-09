@@ -227,6 +227,21 @@ nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold)
     NIXL_DEBUG << "Got " << all_devices.size()
                << " network devices from topology for provider=" << selected_provider_name;
 
+    // Rails are created here, before init() sees the backend params, so this option can only
+    // come from the environment: NIXL_LIBFABRIC_HOMOGENEOUS_PEERS=0 turns it off.
+    std::string homogeneous_peers;
+    if (LibfabricUtils::getCustomStringParam(nixl_b_params_t{},
+                                             "homogeneous_peers",
+                                             homogeneous_peers) == NIXL_SUCCESS) {
+        std::transform(homogeneous_peers.begin(),
+                       homogeneous_peers.end(),
+                       homogeneous_peers.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        homogeneous_peers_ = !(homogeneous_peers == "0" || homogeneous_peers == "false" ||
+                               homogeneous_peers == "no" || homogeneous_peers == "off");
+    }
+    NIXL_DEBUG << "homogeneous_peers=" << homogeneous_peers_;
+
     // Create rails with selected provider - throw on failure
     nixl_status_t rail_status = createRails(all_devices, selected_provider_name);
     if (rail_status != NIXL_SUCCESS) {
@@ -379,8 +394,11 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
         rails_.reserve(num_rails_);
 
         for (size_t i = 0; i < num_rails_; ++i) {
-            rails_.emplace_back(std::make_unique<nixlLibfabricRail>(
-                efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_));
+            rails_.emplace_back(std::make_unique<nixlLibfabricRail>(efa_devices[i],
+                                                                    provider_name,
+                                                                    static_cast<uint16_t>(i),
+                                                                    runtime_,
+                                                                    homogeneous_peers_));
 
             // Initialize EFA device mapping
             efa_device_to_rail_map[efa_devices[i]] = i;
@@ -1048,35 +1066,39 @@ nixlLibfabricRailManager::insertAllAddresses(
 }
 
 nixl_status_t
-nixlLibfabricRailManager::cleanupConnection(const std::vector<fi_addr_t> &fi_addrs_to_remove) {
-    auto &rails = rails_;
-
-    if (fi_addrs_to_remove.size() != rails.size()) {
-        NIXL_ERROR << "Expected " << rails.size() << " fi_addrs, got " << fi_addrs_to_remove.size();
-        return NIXL_ERR_INVALID_PARAM;
-    }
-
-    NIXL_DEBUG << "Cleaning up connection for " << rails.size() << " rails";
-    // Remove addresses from all rails
+nixlLibfabricRailManager::removeAllAddresses(
+    const std::unordered_map<size_t, std::vector<fi_addr_t>> &fi_addrs) {
     nixl_status_t overall_status = NIXL_SUCCESS;
-    for (size_t rail_id = 0; rail_id < rails.size(); ++rail_id) {
-        if (fi_addrs_to_remove[rail_id] != FI_ADDR_UNSPEC) {
-            nixl_status_t status = rails[rail_id]->removeAddress(fi_addrs_to_remove[rail_id]);
-            if (status != NIXL_SUCCESS) {
-                NIXL_ERROR << "Failed to remove address from rail " << rail_id
-                           << ", fi_addr=" << fi_addrs_to_remove[rail_id];
-                overall_status = status;
-                // Continue cleanup for other rails even if one fails
-            } else {
-                NIXL_DEBUG << "Successfully removed address from rail " << rail_id
-                           << ", fi_addr=" << fi_addrs_to_remove[rail_id];
+    for (const auto &[rail_id, addrs] : fi_addrs) {
+        if (rail_id >= rails_.size()) {
+            NIXL_ERROR << "removeAllAddresses: no rail " << rail_id;
+            overall_status = NIXL_ERR_INVALID_PARAM;
+            continue;
+        }
+        for (fi_addr_t fi_addr : addrs) {
+            if (fi_addr == FI_ADDR_UNSPEC || fi_addr == FI_ADDR_NOTAVAIL) {
+                continue;
             }
-        } else {
-            NIXL_DEBUG << "Skipping FI_ADDR_UNSPEC for rail " << rail_id;
+            nixl_status_t status = rails_[rail_id]->removeAddress(fi_addr);
+            if (status != NIXL_SUCCESS && overall_status == NIXL_SUCCESS) {
+                overall_status = status;
+            }
         }
     }
-    NIXL_DEBUG << "Completed cleanup for " << rails.size() << " rails";
     return overall_status;
+}
+
+bool
+nixlLibfabricRailManager::homogeneousPeers() const {
+    if (rails_.empty()) {
+        return false;
+    }
+    for (const auto &rail : rails_) {
+        if (!rail->homogeneousPeers()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 nixl_status_t
@@ -1106,6 +1128,12 @@ nixlLibfabricRailManager::postControlMessage(
         break;
     case ControlMessageType::XFER_ERROR:
         msg_type_value = NIXL_LIBFABRIC_MSG_XFER_ERROR;
+        break;
+    case ControlMessageType::CLOSE:
+        msg_type_value = NIXL_LIBFABRIC_MSG_CLOSE;
+        break;
+    case ControlMessageType::CLOSE_ACK:
+        msg_type_value = NIXL_LIBFABRIC_MSG_CLOSE_ACK;
         break;
     default:
         NIXL_ERROR << "Unknown message type";

@@ -34,3 +34,20 @@ libfabric_backend_test = executable('libfabric_backend_test',
         install: true)
 
 test('libfabric_backend_test', libfabric_backend_test, timeout: 180)
+
+libfabric_close_test = executable('libfabric_close_test',
+        'libfabric_close_test.cpp',
+        dependencies: libfabric_backend_test_dep,
+        include_directories: libfabric_test_include_directories + [include_directories('../../../../src/plugins/libfabric')],
+        cpp_args: ['-DHAVE_LIBFABRIC'],
+        install: true)
+
+test('libfabric_close_test', libfabric_close_test, timeout: 300)
+
+# Needs two nodes; run by hand (see the file header).
+libfabric_close_2node_test = executable('libfabric_close_2node_test',
+        'libfabric_close_2node_test.cpp',
+        dependencies: libfabric_backend_test_dep,
+        include_directories: libfabric_test_include_directories,
+        cpp_args: ['-DHAVE_LIBFABRIC'],
+        install: false)

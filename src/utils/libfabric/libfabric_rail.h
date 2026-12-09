@@ -61,6 +61,9 @@ struct nixlLibfabricReq {
     uint64_t remote_addr; ///< Remote memory address for transfers
     struct fid_mr *local_mr; ///< Local memory registration for transfers
     uint64_t remote_key; ///< Remote access key for transfers
+    /// The owner expects this request may fail (e.g. a probe of a peer that dropped us): a CQ
+    /// error goes to its callback without being reported as a rail failure.
+    bool expect_error = false;
 
     /** Default constructor initializing all fields */
     nixlLibfabricReq()
@@ -406,7 +409,8 @@ public:
     nixlLibfabricRail(const std::string &device,
                       const std::string &provider,
                       uint16_t id,
-                      enum fi_hmem_iface runtime);
+                      enum fi_hmem_iface runtime,
+                      bool homogeneous_peers = false);
 
     /** Destroy rail and cleanup all libfabric resources */
     ~nixlLibfabricRail();
@@ -459,7 +463,10 @@ public:
     // Address vector management methods
     /** Insert remote endpoint address into address vector, and map it to agent_idx */
     nixl_status_t
-    insertAddress(const void *addr, uint32_t agent_idx, fi_addr_t *fi_addr_out) const;
+    insertAddress(const void *addr,
+                  uint32_t agent_idx,
+                  fi_addr_t *fi_addr_out,
+                  bool map_source = true) const;
 
     /** Remove address from address vector, and drop its source-address mapping */
     nixl_status_t
@@ -535,6 +542,20 @@ public:
      *  NIXL_LIBFABRIC_MSG_HANDSHAKE control message. */
     void
     setHandshakeCallback(std::function<void(const std::string &)> callback);
+
+    /** CLOSE and CLOSE_ACK receive callback: (msg_type, payload). Rail 0 only. */
+    void
+    setCloseCallback(std::function<void(uint64_t, const std::string &)> callback);
+
+    /** CLOSE_REQ (RDMA write with imm) callback: (imm_data). Rail 0 only. */
+    void
+    setCloseReqCallback(std::function<void(uint64_t)> callback);
+
+    /** True if FI_OPT_EFA_HOMOGENEOUS_PEERS was requested and accepted on this endpoint. */
+    bool
+    homogeneousPeers() const {
+        return homogeneous_peers_;
+    }
 
     /**
      * @brief Enable or disable a progress thread that handles CQ draining.
@@ -633,6 +654,9 @@ private:
     std::function<void(uint64_t, uint32_t)> xferIdCallback;
     std::function<void(const std::string &)> handshakeCallback;
     std::function<void(uint16_t, uint32_t, uint32_t)> xferErrorCallback;
+    std::function<void(uint64_t, const std::string &)> closeCallback;
+    std::function<void(uint64_t)> closeReqCallback;
+    bool homogeneous_peers_ = false;
 
     // fi_addr_t -> local agent index, indexed directly by fi_addr_t (dense, as the AV is
     // FI_AV_TABLE). Written at connection setup, read on the completion path.

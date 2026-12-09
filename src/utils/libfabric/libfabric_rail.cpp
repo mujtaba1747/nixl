@@ -40,9 +40,13 @@
  * runtimes reject it with -FI_ENOPROTOOPT. Remove once all builds use libfabric >= 2.5 headers.
  */
 #define NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV (-FI_PROV_SPECIFIC_EFA + 8)
+// Same reasoning for FI_OPT_EFA_HOMOGENEOUS_PEERS (libfabric >= 1.22 headers).
+#define NIXL_OPT_EFA_HOMOGENEOUS_PEERS (-FI_PROV_SPECIFIC_EFA + 7)
 #ifdef HAVE_FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV
 static_assert(NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV == FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV,
               "NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV does not match libfabric's value");
+static_assert(NIXL_OPT_EFA_HOMOGENEOUS_PEERS == FI_OPT_EFA_HOMOGENEOUS_PEERS,
+              "NIXL_OPT_EFA_HOMOGENEOUS_PEERS does not match libfabric's value");
 #endif
 
 namespace {
@@ -109,6 +113,7 @@ RequestPool::release(nixlLibfabricReq *req) const {
     req->chunk_offset = 0;
     req->chunk_size = 0;
     req->completion_callback = nullptr;
+    req->expect_error = false;
     memset(&req->ctx, 0, sizeof(fi_context));
 
     // Use pool_index instead of pointer arithmetic for deque compatibility
@@ -423,7 +428,8 @@ DataRequestPool::allocate(nixlLibfabricReq::OpType op_type, uint32_t req_id) {
 nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
                                      const std::string &provider,
                                      uint16_t id,
-                                     enum fi_hmem_iface runtime)
+                                     enum fi_hmem_iface runtime,
+                                     bool homogeneous_peers)
     : rail_id(id),
       device_name(device),
       provider_name(provider),
@@ -647,6 +653,27 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             } else {
                 NIXL_INFO << "Set RNR retry to infinite (7) for rail " << rail_id;
             }
+
+            // The close exchange RDMA-reads a peer's mailbox through a freshly inserted
+            // address while the peer may still hold its old entry for us. Without this option
+            // the EFA provider holds RMA to a new peer until that peer re-sends its provider
+            // handshake, which a peer with an old entry never does, so the read would hang.
+            if (homogeneous_peers) {
+                const bool homogeneous = true;
+                ret = fi_setopt(&endpoint->fid,
+                                FI_OPT_ENDPOINT,
+                                NIXL_OPT_EFA_HOMOGENEOUS_PEERS,
+                                &homogeneous,
+                                sizeof(homogeneous));
+                if (ret) {
+                    NIXL_WARN << "fi_setopt FI_OPT_EFA_HOMOGENEOUS_PEERS failed for rail "
+                              << rail_id << ": " << fi_strerror(-ret)
+                              << " - AV cleanup on disconnect is disabled";
+                } else {
+                    homogeneous_peers_ = true;
+                    NIXL_DEBUG << "Set FI_OPT_EFA_HOMOGENEOUS_PEERS for rail " << rail_id;
+                }
+            }
         }
 
         // Enable endpoint for this rail
@@ -814,6 +841,16 @@ nixlLibfabricRail::setXferIdCallback(std::function<void(uint64_t, uint32_t)> cal
 }
 
 void
+nixlLibfabricRail::setCloseCallback(std::function<void(uint64_t, const std::string &)> callback) {
+    closeCallback = std::move(callback);
+}
+
+void
+nixlLibfabricRail::setCloseReqCallback(std::function<void(uint64_t)> callback) {
+    closeReqCallback = std::move(callback);
+}
+
+void
 nixlLibfabricRail::setXferErrorCallback(
     std::function<void(uint16_t, uint32_t, uint32_t)> callback) {
     xferErrorCallback = callback;
@@ -846,6 +883,18 @@ nixlLibfabricRail::progressCompletionQueue() {
     // CQ lock released here - completion is now local data
 
     if (ret < 0 && ret != -FI_EAGAIN) {
+        nixlLibfabricReq *err_req = (err_ret > 0 && err_entry.op_context) ?
+            findRequestFromContext(err_entry.op_context) :
+            nullptr;
+        if (err_req && err_req->in_use && err_req->expect_error) {
+            NIXL_DEBUG << "Expected CQ error on rail " << rail_id << ": "
+                       << fi_strerror(err_entry.err) << " prov_errno: " << err_entry.prov_errno;
+            if (err_req->completion_callback) {
+                err_req->completion_callback(NIXL_ERR_BACKEND);
+            }
+            releaseRequest(err_req);
+            return NIXL_SUCCESS;
+        }
         NIXL_ERROR << "fi_cq_readfrom returned error " << ret << " on rail " << rail_id << ": "
                    << fi_strerror(-ret);
         if (err_ret > 0) {
@@ -1127,6 +1176,15 @@ nixlLibfabricRail::processRecvCompletion(struct fi_cq_data_entry *comp, fi_addr_
         } else {
             NIXL_WARN << "No handshake callback set; dropping handshake message";
         }
+    } else if (msg_type == NIXL_LIBFABRIC_MSG_CLOSE || msg_type == NIXL_LIBFABRIC_MSG_CLOSE_ACK) {
+        // Like a handshake, a close message names its sender in the payload.
+        if (closeCallback) {
+            std::string payload(static_cast<const char *>(req->buffer), comp->len);
+            closeCallback(msg_type, payload);
+        } else {
+            NIXL_WARN << "No close callback set on rail " << rail_id << "; dropping message type "
+                      << msg_type;
+        }
     } else {
         NIXL_ERROR << "Unknown message type: " << std::hex << msg_type << std::dec;
         result = NIXL_ERR_BACKEND;
@@ -1163,6 +1221,14 @@ nixlLibfabricRail::processRemoteWriteCompletion(struct fi_cq_data_entry *comp,
 
     // For remote write completions, we don't need to post a new receive
     // The write operation doesn't consume a receive buffer
+    if (msg_type == NIXL_LIBFABRIC_MSG_CLOSE_REQ) {
+        if (closeReqCallback) {
+            closeReqCallback(comp->data);
+        } else {
+            NIXL_WARN << "No CLOSE_REQ callback set on rail " << rail_id << "; dropping it";
+        }
+        return NIXL_SUCCESS;
+    }
     if (msg_type == NIXL_LIBFABRIC_MSG_TRANSFER) {
         const uint32_t agent_idx = resolveSourceAddress(src_addr);
         if (agent_idx == kUnknownAgentIdx) {
@@ -1892,7 +1958,8 @@ nixlLibfabricRail::deregisterMemory(struct fid_mr *mr) const {
 nixl_status_t
 nixlLibfabricRail::insertAddress(const void *addr,
                                  uint32_t agent_idx,
-                                 fi_addr_t *fi_addr_out) const {
+                                 fi_addr_t *fi_addr_out,
+                                 bool map_source) const {
     if (!addr || !fi_addr_out) {
         NIXL_ERROR << "Invalid parameters on rail " << rail_id;
         return NIXL_ERR_INVALID_PARAM;
@@ -1912,8 +1979,12 @@ nixlLibfabricRail::insertAddress(const void *addr,
         return NIXL_ERR_BACKEND;
     }
 
-    // Kept together with the insert so the table cannot drift from the AV.
-    mapSourceAddress(*fi_addr_out, agent_idx);
+    // Kept together with the insert so the table cannot drift from the AV. A caller that inserts
+    // ahead of creating the connection (the close probe) skips it: the same address may already
+    // be mapped by a concurrent insert, and the connection maps it once it exists.
+    if (map_source) {
+        mapSourceAddress(*fi_addr_out, agent_idx);
+    }
 
     return NIXL_SUCCESS;
 }
@@ -1940,7 +2011,6 @@ nixlLibfabricRail::removeAddress(fi_addr_t fi_addr) const {
     }
 
     // Clear the mapping so a reused fi_addr is not misattributed to a different peer.
-    // Not reachable yet: cleanupConnection() has no callers; disconnect() never removes AV entries.
     {
         std::unique_lock<std::shared_mutex> lk(src_addr_mutex_);
         if (fi_addr < src_addr_to_agent_.size()) {

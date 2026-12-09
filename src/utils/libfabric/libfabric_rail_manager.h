@@ -192,12 +192,17 @@ public:
                        uint32_t agent_idx,
                        std::unordered_map<size_t, std::vector<fi_addr_t>> &fi_addrs_out,
                        std::vector<char *> &ep_names_out);
-    /** Clean up connection resources for rails
-     * @param fi_addrs_to_remove Libfabric addresses to remove
-     * @return NIXL_SUCCESS on success, error code on failure
+    /** Remove every address a connection inserted (fi_av_remove), on all rails.
+     * Keeps going past a failure so one bad entry does not leak the rest.
+     * @param fi_addrs Addresses per local rail id, as filled by insertAllAddresses
+     * @return NIXL_SUCCESS, or the first error seen
      */
     nixl_status_t
-    cleanupConnection(const std::vector<fi_addr_t> &fi_addrs_to_remove);
+    removeAllAddresses(const std::unordered_map<size_t, std::vector<fi_addr_t>> &fi_addrs);
+
+    /** True if every rail accepted FI_OPT_EFA_HOMOGENEOUS_PEERS (required by the close probe). */
+    bool
+    homogeneousPeers() const;
 
     /** Single-pass transfer preparation and submission with automatic striping/round-robin
      * @param op_type Operation type (WRITE or READ)
@@ -274,6 +279,8 @@ public:
         NOTIFICATION, ///< User notification message
         HANDSHAKE, ///< Peer-idx assignment (NIXL_LIBFABRIC_MSG_HANDSHAKE)
         XFER_ERROR, ///< Batch had unpostable writes (NIXL_LIBFABRIC_MSG_XFER_ERROR)
+        CLOSE, ///< Ask the peer to drop us (NIXL_LIBFABRIC_MSG_CLOSE)
+        CLOSE_ACK, ///< Answer to CLOSE (NIXL_LIBFABRIC_MSG_CLOSE_ACK)
     };
     /** Send control message via control rail
      * @param msg_type Type of control message
@@ -392,6 +399,10 @@ private:
      * by virtual address. init() sets the mode from the dmabuf_mapping parameter. */
     enum class DmabufMappingMode { Auto, ForcePcie, ForceDefault, Off };
     DmabufMappingMode dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
+
+    // Request FI_OPT_EFA_HOMOGENEOUS_PEERS on every rail (env NIXL_LIBFABRIC_HOMOGENEOUS_PEERS,
+    // default true)
+    bool homogeneous_peers_ = true;
 
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;

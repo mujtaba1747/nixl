@@ -34,6 +34,10 @@
 //   "conn"     : string = serialized connection info (only if has_conn == 1).
 //                 Included when the peer hasn't sent us a handshake yet,
 //                 meaning they likely don't have our endpoint addresses.
+//   "mbx_addr", "mbx_key" : uint64 = our close mailbox (version 3, see libfabric_close.cpp)
+//   "mbx_slot", "mbx_gen" : uint32 = our mailbox slot for this connection and its gen;
+//                 slot is nixlLibfabricMailbox::kNoSlot when we cannot release our AV entries
+//                 for this peer (AV cleanup disabled or no free slot).
 //
 // Protocol version 1 sent "idx" (the agent index for imm_data) instead of "ver". It is not
 // interoperable with version 2, so the version check rejects it at connection setup.
@@ -65,6 +69,15 @@ nixlLibfabricEngine::sendHandshakeTo(const nixlLibfabricConnection &conn) const 
     if (has_conn) {
         sd.addStr(NIXL_HANDSHAKE_TAG_CONN, piggybacked_conn_info);
     }
+    const bool has_mbx = av_cleanup_enabled_ && conn.my_slot_ != nixlLibfabricMailbox::kNoSlot;
+    const uint64_t mbx_addr = has_mbx ? mailbox_.baseAddr() : 0;
+    const uint64_t mbx_key = has_mbx ? mailbox_.key() : 0;
+    const uint32_t mbx_slot = has_mbx ? conn.my_slot_ : nixlLibfabricMailbox::kNoSlot;
+    const uint32_t mbx_gen = has_mbx ? conn.my_gen_ : 0;
+    sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_ADDR, &mbx_addr, sizeof(mbx_addr));
+    sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_KEY, &mbx_key, sizeof(mbx_key));
+    sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_SLOT, &mbx_slot, sizeof(mbx_slot));
+    sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_GEN, &mbx_gen, sizeof(mbx_gen));
     std::string payload = sd.exportStr();
 
     if (payload.size() > NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE) {
@@ -176,9 +189,26 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
         }
     }
 
+    nixlLibfabricConnection::PeerMailbox peer_mbx;
+    if (sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_ADDR, &peer_mbx.addr, sizeof(peer_mbx.addr)) !=
+            NIXL_SUCCESS ||
+        sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_KEY, &peer_mbx.key, sizeof(peer_mbx.key)) !=
+            NIXL_SUCCESS ||
+        sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_SLOT, &peer_mbx.slot, sizeof(peer_mbx.slot)) !=
+            NIXL_SUCCESS ||
+        sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_GEN, &peer_mbx.gen, sizeof(peer_mbx.gen)) !=
+            NIXL_SUCCESS) {
+        NIXL_ERROR << "Handshake from '" << peer_agent_name << "' is missing its mailbox fields";
+        return;
+    }
+    // Both sides must be able to release their entries, or neither does.
+    peer_mbx.known = true;
+    peer_mbx.valid = av_cleanup_enabled_ && peer_mbx.slot != nixlLibfabricMailbox::kNoSlot;
+
     NIXL_DEBUG << "Received handshake from peer '" << peer_agent_name
                << "' proto_ver=" << peer_proto_ver
-               << " piggybacked_conn_info_len=" << piggybacked_conn_info.size();
+               << " piggybacked_conn_info_len=" << piggybacked_conn_info.size()
+               << " mbx_slot=" << peer_mbx.slot;
 
     // Process the decoded handshake.
     std::shared_ptr<nixlLibfabricConnection> conn;
@@ -191,6 +221,18 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
     }
 
     if (!conn) {
+        {
+            // A peer only sends a fresh handshake after its close probe saw that we removed
+            // our old entries for it. If we are still closing, inserting now would give the
+            // new connection entries that are about to be removed.
+            std::lock_guard<std::mutex> clk(close_mutex_);
+            if (closing_.count(peer_agent_name)) {
+                NIXL_ERROR << "Fresh handshake from '" << peer_agent_name
+                           << "' while our close of it is still open; dropping it";
+                return;
+            }
+        }
+        applyPeerMailbox(peer_agent_name, peer_mbx);
         {
             std::lock_guard<std::mutex> plk(pending_handshake_mutex_);
             pending_inbound_handshakes_.insert(peer_agent_name);
@@ -206,8 +248,8 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
                        << ", and no piggybacked_conn_info provided in handshake";
             return;
         } else {
-            nixl_status_t load_status =
-                this->loadRemoteConnInfo(peer_agent_name, piggybacked_conn_info);
+            nixl_status_t load_status = loadRemoteConnInfoImpl(
+                peer_agent_name, piggybacked_conn_info, /*from_handshake=*/true);
             if (load_status != NIXL_SUCCESS) {
                 NIXL_ERROR << "Failed to loadRemoteConnInfo() received with handshake. "
                            << "peer agent: " << peer_agent_name
@@ -219,6 +261,7 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
     } else {
         {
             std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
+            conn->peer_mbx_ = peer_mbx;
             conn->handshake_received_.store(true, std::memory_order_release);
         }
         conn->handshake_cv_.notify_all();
@@ -262,35 +305,7 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
 
 void
 nixlLibfabricEngine::queueHandshakeReply(std::shared_ptr<nixlLibfabricConnection> conn) {
-    {
-        const std::lock_guard<std::mutex> lock(cm_mutex_);
-        if (cm_thread_stop_) {
-            return; // engine teardown; the peer's next re-add re-triggers the reply
-        }
-        pending_replies_.push_back(std::move(conn));
-        if (!cm_thread_.joinable()) {
-            cm_thread_ = std::thread(&nixlLibfabricEngine::cmThread, this);
-        }
-    }
-    cm_cv_.notify_one();
-}
-
-void
-nixlLibfabricEngine::cmThread() {
-    while (true) {
-        std::shared_ptr<nixlLibfabricConnection> conn;
-        {
-            std::unique_lock<std::mutex> lock(cm_mutex_);
-            cm_cv_.wait(lock, [this]() { return cm_thread_stop_ || !pending_replies_.empty(); });
-            if (cm_thread_stop_) {
-                return; // pending replies are dropped: teardown makes them moot
-            }
-            conn = std::move(pending_replies_.front());
-            pending_replies_.pop_front();
-        }
-        if (cm_thread_stop_) {
-            continue; // teardown started: drop the popped reply
-        }
+    queueCmTask([this, conn]() {
         // DISCONNECTED is also the pre-connect state of a live registration, so the
         // state cannot decide this: only a registration that is gone (disconnect()
         // removes it) means no reply. An unconnected holder still owes one — nothing
@@ -301,7 +316,7 @@ nixlLibfabricEngine::cmThread() {
             if (it == connections_.end() || it->second != conn) {
                 NIXL_DEBUG << "Skipping re-establishment reply to '" << conn->remoteAgent_
                            << "': connection no longer registered";
-                continue;
+                return;
             }
         }
         nixl_status_t status = sendHandshakeTo(*conn);
@@ -309,6 +324,63 @@ nixlLibfabricEngine::cmThread() {
             NIXL_WARN << "Replying to re-establishment handshake from '" << conn->remoteAgent_
                       << "' failed (non-fatal; re-triggers on the peer's next re-add): status="
                       << status;
+        }
+    });
+}
+
+bool
+nixlLibfabricEngine::queueCmTask(std::function<void()> task) {
+    {
+        const std::lock_guard<std::mutex> lock(cm_mutex_);
+        if (cm_thread_stop_) {
+            return false; // engine teardown
+        }
+        cm_tasks_.push_back(std::move(task));
+        if (!cm_thread_.joinable()) {
+            cm_thread_ = std::thread(&nixlLibfabricEngine::cmThread, this);
+        }
+    }
+    cm_cv_.notify_one();
+    return true;
+}
+
+void
+nixlLibfabricEngine::cmThread() {
+    // While closes are open the thread wakes every tick to check drains and deadlines and,
+    // without a progress thread, to progress the rails so that close messages and the
+    // operations being drained complete.
+    constexpr auto kTick = std::chrono::milliseconds(1);
+    while (true) {
+        std::function<void()> task;
+        bool closes_open;
+        {
+            std::lock_guard<std::mutex> lock(close_mutex_);
+            closes_open = !closing_.empty();
+        }
+        {
+            std::unique_lock<std::mutex> lock(cm_mutex_);
+            auto ready = [this]() { return cm_thread_stop_ || !cm_tasks_.empty(); };
+            if (closes_open) {
+                cm_cv_.wait_for(lock, kTick, ready);
+            } else {
+                cm_cv_.wait(lock, ready);
+            }
+            if (cm_thread_stop_) {
+                return; // queued tasks are dropped: teardown makes them moot
+            }
+            if (!cm_tasks_.empty()) {
+                task = std::move(cm_tasks_.front());
+                cm_tasks_.pop_front();
+            }
+        }
+        if (task) {
+            task();
+        }
+        if (closes_open) {
+            if (!progress_thread_enabled_) {
+                rail_manager_.progressActiveRails();
+            }
+            driveCloses();
         }
     }
 }
