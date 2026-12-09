@@ -37,45 +37,16 @@ using Mailbox = nixlLibfabricMailbox;
 static const milliseconds kWait(20000);
 
 static void
-testCodecs() {
-    for (uint32_t gen : {0u, 1u, 0xABCu, 0xFFFFFFFFu}) {
-        for (auto st : {Mailbox::State::FREE,
-                        Mailbox::State::OPEN,
-                        Mailbox::State::CLOSING,
-                        Mailbox::State::REMOVED}) {
-            uint32_t g;
-            Mailbox::State s;
-            Mailbox::decode(Mailbox::encode(gen, st), g, s);
-            nixl_exit_on_failure(g == gen && s == st, "mailbox word round trip");
-        }
-    }
-    for (uint32_t slot : {0u, 1u, 16383u, 65535u}) {
-        for (uint32_t gen : {0u, 0x7FFu, 0xFFFu, 0x12345u}) {
-            uint64_t imm = nixlMakeCloseReqImm(slot, gen);
-            nixl_exit_on_failure(NIXL_GET_MSG_TYPE_FROM_IMM(imm) == NIXL_LIBFABRIC_MSG_CLOSE_REQ,
-                                 "CLOSE_REQ imm type");
-            uint32_t s, g;
-            nixlParseCloseReqImm(imm, s, g);
-            nixl_exit_on_failure(s == slot && g == (gen & NIXL_CLOSE_REQ_GEN_MASK),
-                                 "CLOSE_REQ imm round trip");
-        }
-    }
-
+testGens() {
     Mailbox mbx;
-    nixl_exit_on_failure(mbx.allocate(3, 1) == NIXL_SUCCESS, "mailbox allocate");
-    uint32_t s[3], g[3];
-    for (int i = 0; i < 3; ++i) {
-        nixl_exit_on_failure(mbx.allocSlot(s[i], g[i]), "allocSlot");
-        nixl_exit_on_failure(mbx.get(s[i]) == Mailbox::encode(g[i], Mailbox::State::OPEN),
-                             "allocSlot sets OPEN");
+    uint32_t prev = mbx.nextGen();
+    nixl_exit_on_failure(prev != 0, "gen 0 is reserved");
+    for (int i = 0; i < 1000; ++i) {
+        uint32_t gen = mbx.nextGen();
+        nixl_exit_on_failure(gen != 0 && gen != prev, "gens are nonzero and fresh");
+        prev = gen;
     }
-    uint32_t extra, extra_gen;
-    nixl_exit_on_failure(!mbx.allocSlot(extra, extra_gen), "allocSlot past capacity");
-    mbx.freeSlot(s[1]);
-    nixl_exit_on_failure(mbx.allocSlot(extra, extra_gen) && extra == s[1] && extra_gen != g[1],
-                         "reused slot gets a new gen");
-    mbx.release(nullptr);
-    cout << "codecs OK" << endl;
+    cout << "gens OK" << endl;
 }
 
 static nixlLibfabricEngine *
@@ -245,7 +216,7 @@ main(int argc, char **argv) {
     setenv("NIXL_LIBFABRIC_TEST_DELAY_REMOVE_AGENT", "SlowB", 1);
 
     int cycles = argc > 1 ? atoi(argv[1]) : 20;
-    testCodecs();
+    testGens();
     testCycles(cycles);
     testCrossing();
     testSlowPeer();

@@ -29,6 +29,7 @@
 #include <thread>
 #include <ostream>
 #include <stack>
+#include <unordered_map>
 
 #include "nixl.h"
 #include "backend/backend_aux.h"
@@ -61,9 +62,6 @@ struct nixlLibfabricReq {
     uint64_t remote_addr; ///< Remote memory address for transfers
     struct fid_mr *local_mr; ///< Local memory registration for transfers
     uint64_t remote_key; ///< Remote access key for transfers
-    /// The owner expects this request may fail (e.g. a probe of a peer that dropped us): a CQ
-    /// error goes to its callback without being reported as a rail failure.
-    bool expect_error = false;
 
     /** Default constructor initializing all fields */
     nixlLibfabricReq()
@@ -409,8 +407,7 @@ public:
     nixlLibfabricRail(const std::string &device,
                       const std::string &provider,
                       uint16_t id,
-                      enum fi_hmem_iface runtime,
-                      bool homogeneous_peers = false);
+                      enum fi_hmem_iface runtime);
 
     /** Destroy rail and cleanup all libfabric resources */
     ~nixlLibfabricRail();
@@ -547,15 +544,26 @@ public:
     void
     setCloseCallback(std::function<void(uint64_t, const std::string &)> callback);
 
-    /** CLOSE_REQ (RDMA write with imm) callback: (imm_data). Rail 0 only. */
-    void
-    setCloseReqCallback(std::function<void(uint64_t)> callback);
+    /** fi_inject_write under the endpoint lock, without retries. Returns libfabric's code:
+     *  0, -FI_EAGAIN (e.g. the peer's provider handshake has not arrived yet), or an error. */
+    int
+    injectWrite(const void *buf,
+                size_t len,
+                fi_addr_t dest,
+                uint64_t remote_addr,
+                uint64_t remote_key) const;
 
-    /** True if FI_OPT_EFA_HOMOGENEOUS_PEERS was requested and accepted on this endpoint. */
-    bool
-    homogeneousPeers() const {
-        return homogeneous_peers_;
-    }
+    /** Track whether any completion arrives from fi_addr (the close probe's entry). */
+    void
+    watchReceives(fi_addr_t fi_addr) const;
+    void
+    unwatchReceives(fi_addr_t fi_addr) const;
+
+    /** Remove fi_addr and insert addr again, giving the provider a fresh peer for it, unless a
+     *  completion from fi_addr arrived since it was watched (then the peer's state on this entry
+     *  matters and it is kept). reinserted says which; fi_addr is updated. */
+    nixl_status_t
+    reinsertQuietAddress(const void *addr, fi_addr_t &fi_addr, bool &reinserted) const;
 
     /**
      * @brief Enable or disable a progress thread that handles CQ draining.
@@ -655,8 +663,13 @@ private:
     std::function<void(const std::string &)> handshakeCallback;
     std::function<void(uint16_t, uint32_t, uint32_t)> xferErrorCallback;
     std::function<void(uint64_t, const std::string &)> closeCallback;
-    std::function<void(uint64_t)> closeReqCallback;
-    bool homogeneous_peers_ = false;
+
+    // Close probe: entries whose incoming completions are noted (see watchReceives())
+    mutable std::mutex rx_watch_mutex_;
+    mutable std::unordered_map<fi_addr_t, bool> rx_watch_;
+    mutable std::atomic<int> rx_watch_count_{0};
+    void
+    noteWatchedReceives(const fi_addr_t *src_addrs, int count) const;
 
     // fi_addr_t -> local agent index, indexed directly by fi_addr_t (dense, as the AV is
     // FI_AV_TABLE). Written at connection setup, read on the completion path.

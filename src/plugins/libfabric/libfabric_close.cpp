@@ -33,26 +33,30 @@
  *  CLOSE {name, gen}  ------- rail-0 send ------->     conn(A) closing: new posts refused
  *                                                      wait for B's in-flight ops (bounded)
  *                     <------ rail-0 send --------     CLOSE_ACK {name, gen}
- *                                                      ACK send completed -> fi_av_remove(A)
- *                                                      mailbox[slot of A] = REMOVED
- *  ACK received -> fi_av_remove(B)
- *  mailbox[slot of B] = REMOVED, keep a tombstone for B (where B's word for us lives)
+ *                                                      ACK send completed -> fi_av_remove(A),
+ *                                                      rail 0 last
+ *  ACK received -> fi_av_remove(B), rail 0 last; keep a tombstone for B (its mailbox)
  *
- *  A reloads B later (loadRemoteConnInfo), with a tombstone for B:
- *  insert B's rail-0 address, RDMA-read B's word for us
- *    REMOVED / FREE / different gen -> insert the other rails, send the handshake
- *    CLOSING                        -> read again
- *    OPEN (B never got our CLOSE)   -> RDMA write-with-imm CLOSE_REQ to B's doorbell, read again
- *    read fails                     -> B is unreachable (and so has no live entry): go ahead
+ *  A reloads B later (loadRemoteConnInfo), with a tombstone for B: the probe.
+ *  Insert B's rail-0 address afresh and fi_inject_write 8 bytes into B's mailbox. The EFA
+ *  provider holds RMA to a new peer until that peer's provider handshake arrives, and asks for
+ *  it once with a trigger packet that carries no msg_id. What B's provider does with the
+ *  trigger tells us what we need:
+ *    B still holds its old entry for A -> that entry already sent its handshake and never
+ *                                          sends another: the write stays at -FI_EAGAIN
+ *    B has removed A (or never knew A)  -> A is an unknown peer to B, which answers with a
+ *                                          fresh handshake: the write goes through
+ *  While it stays at -FI_EAGAIN, A replaces its probe entry with a fresh one now and then, so
+ *  a new trigger goes out once B has removed. Success -> insert the other rails and send the
+ *  NIXL handshake. Removing rail 0 last makes a fresh answer there mean every rail is clear.
  *
  * Removal rule: a side calls fi_av_remove only once all of its own sends to the peer have
  * completed and the last message it expects from the peer has arrived (CLOSE_ACK for the closer,
  * CLOSE for the responder, the peer's CLOSE_ACK too when CLOSEs cross). So no two-sided message
  * arrives at an entry that is already gone (it would create an implicit AV entry and pin an AH).
  *
- * FI_OPT_EFA_HOMOGENEOUS_PEERS is required: without it, RMA through the freshly inserted address
- * waits for a provider handshake that a peer with an old entry never re-sends. If any rail did
- * not accept it, the exchange is disabled and disconnect() keeps today's behaviour (no removal).
+ * The probe relies on FI_OPT_EFA_HOMOGENEOUS_PEERS being off (the default; NIXL never sets
+ * it): with it on, RMA would not wait for the handshake and the write would always succeed.
  */
 
 #include <algorithm>
@@ -66,18 +70,17 @@ using Clock = std::chrono::steady_clock;
 using CloseState = nixlLibfabricConnection::CloseState;
 using CloseRole = nixlLibfabricConnection::CloseRole;
 using PeerMailbox = nixlLibfabricConnection::PeerMailbox;
-using MbxState = nixlLibfabricMailbox::State;
 
 namespace {
 
-// Concurrent probes (reconnects to peers we closed) we can have outstanding
-constexpr size_t kNumProbeBuffers = 256;
-// Tombstones kept per mailbox slot; a tombstone is ~40 bytes plus the agent name
-constexpr size_t kTombstonesPerSlot = 4;
+// Peers we remember having closed; a tombstone is ~32 bytes plus the agent name
+constexpr size_t kMaxTombstones = 65536;
 // Teardown waits at most this long for the exchanges it starts
 constexpr auto kTeardownCloseWait = std::chrono::milliseconds(1000);
-constexpr auto kProbeMinBackoff = std::chrono::milliseconds(1);
-constexpr auto kProbeMaxBackoff = std::chrono::milliseconds(50);
+// Probe: time between write attempts, and how long one probe entry waits for the peer's
+// handshake before it is replaced by a fresh one (a new trigger)
+constexpr auto kProbePoll = std::chrono::microseconds(200);
+constexpr auto kProbeRetrigger = std::chrono::milliseconds(20);
 
 const char *
 roleName(CloseRole role) {
@@ -88,8 +91,6 @@ roleName(CloseRole role) {
         return "closer";
     case CloseRole::RESPONDER:
         return "responder";
-    case CloseRole::FORCED:
-        return "forced";
     }
     return "unknown";
 }
@@ -124,11 +125,6 @@ nixlLibfabricEngine::initCloseExchange() {
         NIXL_SUCCESS) {
         close_probe_timeout_ = std::chrono::milliseconds(value);
     }
-    size_t num_slots = NIXL_LIBFABRIC_DEFAULT_CLOSE_MAILBOX_SLOTS;
-    if (LibfabricUtils::getCustomIntParam(getCustomParams(), "close_mailbox_slots", value) ==
-        NIXL_SUCCESS) {
-        num_slots = std::clamp<size_t>(value, 1, NIXL_LIBFABRIC_MAX_CLOSE_MAILBOX_SLOTS);
-    }
 
     // Test hook: delay our fi_av_remove, to open the window the reconnect probe guards.
     // NIXL_LIBFABRIC_TEST_DELAY_REMOVE_AGENT limits it to one agent (tests run several per
@@ -162,29 +158,20 @@ nixlLibfabricEngine::initCloseExchange() {
         NIXL_INFO << "AV cleanup on disconnect disabled by the av_cleanup parameter";
         return;
     }
-    if (!rail_manager_.homogeneousPeers()) {
-        NIXL_INFO << "AV cleanup on disconnect disabled: FI_OPT_EFA_HOMOGENEOUS_PEERS is not set "
-                     "on every rail";
-        return;
-    }
 
     auto &rail0 = rail_manager_.getRail(0);
     mr_virt_addr_ = (rail0.getRailInfo()->domain_attr->mr_mode & FI_MR_VIRT_ADDR) != 0;
-    if (mailbox_.allocate(num_slots, kNumProbeBuffers) != NIXL_SUCCESS ||
-        mailbox_.registerOn(rail0) != NIXL_SUCCESS) {
+    if (mailbox_.registerOn(rail0) != NIXL_SUCCESS) {
         NIXL_WARN << "Could not set up the close mailbox; AV cleanup on disconnect disabled";
-        mailbox_.release(&rail0);
         return;
     }
 
     rail0.setCloseCallback([this](uint64_t msg_type, const std::string &payload) {
         handleCloseMessage(msg_type, payload);
     });
-    rail0.setCloseReqCallback([this](uint64_t imm_data) { handleCloseReq(imm_data); });
 
     av_cleanup_enabled_ = true;
-    NIXL_INFO << "AV cleanup on disconnect enabled: " << num_slots
-              << " mailbox slots, close_timeout_ms=" << close_timeout_.count()
+    NIXL_INFO << "AV cleanup on disconnect enabled: close_timeout_ms=" << close_timeout_.count()
               << ", close_probe_timeout_ms=" << close_probe_timeout_.count();
 }
 
@@ -284,18 +271,10 @@ nixlLibfabricEngine::startCloseLocked(const std::shared_ptr<nixlLibfabricConnect
         std::lock_guard<std::mutex> lock(close_mutex_);
         conn->close_role_ = role;
         conn->close_state_ = CloseState::DRAINING;
-        auto drain = close_timeout_;
-        if (role == CloseRole::FORCED) {
-            // The peer is waiting for us in its reconnect probe; drain for at most half of it
-            drain = std::min<std::chrono::milliseconds>(close_timeout_, close_probe_timeout_ / 2);
-        }
-        conn->close_deadline_ = Clock::now() + drain;
+        conn->close_deadline_ = Clock::now() + close_timeout_;
         closing_[conn->remoteAgent_] = conn;
         if (role != CloseRole::CLOSER) {
             closed_by_peer_.insert(conn->remoteAgent_);
-        }
-        if (conn->my_slot_ != nixlLibfabricMailbox::kNoSlot) {
-            mailbox_.set(conn->my_slot_, conn->my_gen_, MbxState::CLOSING);
         }
     }
     NIXL_INFO << "Closing connection to " << conn->remoteAgent_ << " as " << roleName(role)
@@ -323,13 +302,12 @@ nixlLibfabricEngine::handleCloseMessage(uint64_t msg_type, const std::string &pa
     PeerMailbox mbx;
     if (peer_name.empty() || sd.getBuf(NIXL_CLOSE_TAG_GEN, &mbx.gen, sizeof(mbx.gen)) != NIXL_SUCCESS ||
         sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_ADDR, &mbx.addr, sizeof(mbx.addr)) != NIXL_SUCCESS ||
-        sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_KEY, &mbx.key, sizeof(mbx.key)) != NIXL_SUCCESS ||
-        sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_SLOT, &mbx.slot, sizeof(mbx.slot)) != NIXL_SUCCESS) {
+        sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_KEY, &mbx.key, sizeof(mbx.key)) != NIXL_SUCCESS) {
         NIXL_ERROR << "Malformed close message type " << msg_type;
         return;
     }
     mbx.known = true;
-    mbx.valid = mbx.slot != nixlLibfabricMailbox::kNoSlot;
+    mbx.valid = mbx.gen != 0;
     // Runs on the progress thread (inside a completion): hand off, never post from here.
     queueCmTask(
         [this, msg_type, peer_name, mbx]() { processCloseMessage(msg_type, peer_name, mbx); });
@@ -412,58 +390,6 @@ nixlLibfabricEngine::processCloseMessage(uint64_t msg_type,
     }
 }
 
-void
-nixlLibfabricEngine::handleCloseReq(uint64_t imm_data) {
-    uint32_t slot = 0;
-    uint32_t gen_low = 0;
-    nixlParseCloseReqImm(imm_data, slot, gen_low);
-    queueCmTask([this, slot, gen_low]() {
-        std::shared_ptr<nixlLibfabricConnection> conn;
-        std::lock_guard<std::mutex> lock(connection_state_mutex_);
-        std::string name;
-        {
-            std::lock_guard<std::mutex> clk(close_mutex_);
-            auto owner = slot_owner_.find(slot);
-            if (owner == slot_owner_.end()) {
-                NIXL_DEBUG << "CLOSE_REQ for unused slot " << slot << "; ignored";
-                return;
-            }
-            name = owner->second;
-            auto closing = closing_.find(name);
-            if (closing != closing_.end()) {
-                auto &c = closing->second;
-                if ((c->my_gen_ & NIXL_CLOSE_REQ_GEN_MASK) == gen_low) {
-                    // The peer already removed us and is reconnecting: stop waiting for it
-                    NIXL_INFO << "CLOSE_REQ from " << name << " during our close; removing now";
-                    c->remove_now_ = true;
-                    conn = c;
-                }
-            }
-        }
-        if (!conn) {
-            auto it = connections_.find(name);
-            if (it == connections_.end() || !it->second || it->second->my_slot_ != slot ||
-                (it->second->my_gen_ & NIXL_CLOSE_REQ_GEN_MASK) != gen_low) {
-                NIXL_DEBUG << "CLOSE_REQ for slot " << slot << " does not match a connection";
-                return;
-            }
-            conn = it->second;
-            NIXL_INFO << "CLOSE_REQ from " << name
-                      << ": it removed us without our answer; removing our entries for it";
-            connections_.erase(it);
-            conn->disconnect();
-            startCloseLocked(conn, CloseRole::FORCED);
-            return;
-        }
-        std::weak_ptr<nixlLibfabricConnection> weak = conn;
-        queueCmTask([this, weak]() {
-            if (auto c = weak.lock()) {
-                driveClose(c);
-            }
-        });
-    });
-}
-
 /****************************************
  * Driving a close (CM thread)
  *****************************************/
@@ -514,11 +440,9 @@ nixlLibfabricEngine::driveClose(const std::shared_ptr<nixlLibfabricConnection> &
                 conn->expect_ack_ = true;
                 conn->close_state_ = CloseState::AWAIT_ACK;
                 action = Action::SEND_CLOSE;
-            } else if (conn->close_role_ == CloseRole::RESPONDER) {
+            } else {
                 conn->close_state_ = CloseState::ACKING;
                 action = Action::SEND_ACK;
-            } else {
-                action = Action::REMOVE; // FORCED: the peer expects no message from us
             }
             break;
         }
@@ -556,7 +480,7 @@ nixlLibfabricEngine::driveClose(const std::shared_ptr<nixlLibfabricConnection> &
         const bool ack = (action == Action::SEND_ACK);
         if (sendCloseMessage(conn, ack) != NIXL_SUCCESS) {
             // Could not even post: treat the peer as gone. If it is in fact alive, our
-            // reconnect probe (and CLOSE_REQ) cleans up its side later.
+            // reconnect probe waits for it to remove its side.
             {
                 std::lock_guard<std::mutex> lock(close_mutex_);
                 conn->remove_now_ = true;
@@ -586,11 +510,9 @@ nixlLibfabricEngine::sendCloseMessage(const std::shared_ptr<nixlLibfabricConnect
     const uint32_t gen = conn->my_gen_;
     const uint64_t mbx_addr = mailbox_.baseAddr();
     const uint64_t mbx_key = mailbox_.key();
-    const uint32_t mbx_slot = conn->my_slot_;
     sd.addBuf(NIXL_CLOSE_TAG_GEN, &gen, sizeof(gen));
     sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_ADDR, &mbx_addr, sizeof(mbx_addr));
     sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_KEY, &mbx_key, sizeof(mbx_key));
-    sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_SLOT, &mbx_slot, sizeof(mbx_slot));
     const std::string payload = sd.exportStr();
 
     auto &rail0 = rail_manager_.getRail(0);
@@ -675,22 +597,11 @@ nixlLibfabricEngine::removeClosed(const std::shared_ptr<nixlLibfabricConnection>
                 tombstone_order_.push_back(conn->remoteAgent_);
             }
             tombstones_[conn->remoteAgent_] = peer;
-            const size_t cap = std::max<size_t>(1, mailbox_.numSlots() * kTombstonesPerSlot);
-            while (tombstone_order_.size() > cap) {
+            while (tombstone_order_.size() > kMaxTombstones) {
                 tombstones_.erase(tombstone_order_.front());
                 tombstone_order_.pop_front();
             }
         }
-        if (remove && conn->my_slot_ != nixlLibfabricMailbox::kNoSlot) {
-            slot_owner_.erase(conn->my_slot_);
-        }
-    }
-    // Only after closing_ no longer has it: a peer that reads REMOVED may handshake at once.
-    // With the entries kept, the word stays CLOSING and the slot stays taken, so a peer that
-    // does probe us never sees a removal that did not happen.
-    if (remove && conn->my_slot_ != nixlLibfabricMailbox::kNoSlot) {
-        mailbox_.set(conn->my_slot_, conn->my_gen_, MbxState::REMOVED);
-        mailbox_.freeSlot(conn->my_slot_);
     }
     close_cv_.notify_all();
     if (remove) {
@@ -721,87 +632,6 @@ nixlLibfabricEngine::awaitLocalClose(const std::string &agent_name) {
 }
 
 nixl_status_t
-nixlLibfabricEngine::mailboxRdma(fi_addr_t dest,
-                                 uint64_t remote_addr,
-                                 uint64_t remote_key,
-                                 uint64_t imm,
-                                 std::chrono::milliseconds timeout,
-                                 uint64_t &word_out) {
-    struct Waiter {
-        std::mutex mutex;
-        std::condition_variable cv;
-        bool done = false;
-        bool abandoned = false;
-        nixl_status_t status = NIXL_IN_PROG;
-    };
-
-    uint32_t probe_idx = 0;
-    if (!mailbox_.allocProbe(probe_idx)) {
-        NIXL_WARN << "No free close-probe buffer";
-        return NIXL_ERR_BACKEND;
-    }
-    void *buf = mailbox_.probeBuffer(probe_idx);
-    std::memset(buf, 0, sizeof(uint64_t));
-
-    auto &rail0 = rail_manager_.getRail(0);
-    const auto op = imm ? nixlLibfabricReq::WRITE : nixlLibfabricReq::READ;
-    nixlLibfabricReq *req = rail0.allocateDataRequest(op, LibfabricUtils::getNextXferId());
-    if (!req) {
-        mailbox_.freeProbe(probe_idx);
-        return NIXL_ERR_BACKEND;
-    }
-    auto waiter = std::make_shared<Waiter>();
-    // A peer that already removed us rejects the access (unknown peer): an answer, not a fault.
-    req->expect_error = true;
-    req->completion_callback = [this, waiter, probe_idx](nixl_status_t status) {
-        bool free_it;
-        {
-            std::lock_guard<std::mutex> lk(waiter->mutex);
-            waiter->done = true;
-            waiter->status = status;
-            free_it = waiter->abandoned;
-        }
-        waiter->cv.notify_all();
-        if (free_it) {
-            mailbox_.freeProbe(probe_idx);
-        }
-    };
-
-    nixl_status_t status = imm ?
-        rail0.postWrite(buf, sizeof(uint64_t), mailbox_.desc(), imm, dest, remote_addr, remote_key,
-                        req) :
-        rail0.postRead(buf, sizeof(uint64_t), mailbox_.desc(), dest, remote_addr, remote_key, req);
-    if (status != NIXL_SUCCESS) {
-        rail0.releaseRequest(req);
-        mailbox_.freeProbe(probe_idx);
-        return status;
-    }
-
-    const auto deadline = Clock::now() + timeout;
-    std::unique_lock<std::mutex> lk(waiter->mutex);
-    while (!waiter->done && Clock::now() < deadline) {
-        if (progress_thread_enabled_) {
-            waiter->cv.wait_until(lk, deadline, [&]() { return waiter->done; });
-        } else {
-            lk.unlock();
-            rail0.progressCompletionQueue();
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
-            lk.lock();
-        }
-    }
-    if (!waiter->done) {
-        waiter->abandoned = true; // the completion frees the probe buffer if it ever comes
-        return NIXL_ERR_BACKEND;
-    }
-    lk.unlock();
-    if (waiter->status == NIXL_SUCCESS && !imm) {
-        word_out = reinterpret_cast<std::atomic<uint64_t> *>(buf)->load(std::memory_order_acquire);
-    }
-    mailbox_.freeProbe(probe_idx);
-    return waiter->status;
-}
-
-nixl_status_t
 nixlLibfabricEngine::probePeerRemoved(const std::string &agent_name,
                                       const std::array<char, LF_EP_NAME_MAX_LEN> &ctrl_endpoint,
                                       const PeerMailbox &tomb) {
@@ -814,76 +644,71 @@ nixlLibfabricEngine::probePeerRemoved(const std::string &agent_name,
     if (status != NIXL_SUCCESS) {
         return status;
     }
+    // A message from the peer on this entry means its provider state for it matters: the entry
+    // must then not be replaced (see reinsertQuietAddress()).
+    rail0.watchReceives(dest);
 
-    const uint64_t word_addr =
-        nixlLibfabricMailbox::remoteSlotAddr(tomb.addr, tomb.slot, mr_virt_addr_);
+    // Drop the probe entry, unless a connection to the peer has taken it over meanwhile
+    auto give_up = [&]() {
+        rail0.unwatchReceives(dest);
+        std::lock_guard<std::mutex> lock(connection_state_mutex_);
+        if (dest != FI_ADDR_UNSPEC && !connections_.count(agent_name)) {
+            rail0.removeAddress(dest);
+        }
+        return NIXL_ERR_BACKEND;
+    };
+
+    const uint64_t probe_addr = nixlLibfabricMailbox::remoteProbeAddr(tomb.addr, mr_virt_addr_);
+    const uint64_t zero = 0;
     const auto start = Clock::now();
     const auto deadline = start + close_probe_timeout_;
-    auto backoff = kProbeMinBackoff;
-    bool close_req_sent = false;
-    int reads = 0;
+    auto attempt_start = start;
+    int triggers = 1;
 
     while (true) {
-        const auto now = Clock::now();
-        const auto remaining =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-        uint64_t word = 0;
-        status = mailboxRdma(dest,
-                             word_addr,
-                             tomb.key,
-                             0,
-                             std::max(remaining, std::chrono::milliseconds(1)),
-                             word);
-        ++reads;
-        if (status != NIXL_SUCCESS) {
-            // An unreachable peer, a peer whose device has no address handle for us, or a peer
-            // whose mailbox is gone (it restarted) holds no live entry for us.
-            NIXL_INFO << "Close probe of " << agent_name << " got status " << status
-                      << "; treating the peer as having no entry for us";
-            return NIXL_SUCCESS;
-        }
-        uint32_t gen = 0;
-        MbxState state = MbxState::FREE;
-        nixlLibfabricMailbox::decode(word, gen, state);
-        if (gen != tomb.gen || state == MbxState::REMOVED || state == MbxState::FREE) {
-            NIXL_DEBUG << "Close probe of " << agent_name << ": peer has removed us (state "
-                       << nixlLibfabricMailbox::stateName(state) << ", " << reads << " read(s), "
+        const int ret = rail0.injectWrite(&zero, sizeof(zero), dest, probe_addr, tomb.key);
+        if (ret == 0) {
+            rail0.unwatchReceives(dest);
+            NIXL_DEBUG << "Close probe of " << agent_name << ": the peer holds no old entry for us ("
+                       << triggers << " trigger(s), "
                        << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() -
                                                                                 start)
                               .count()
                        << " ms)";
             return NIXL_SUCCESS;
         }
-        if (state == MbxState::OPEN && !close_req_sent) {
-            NIXL_INFO << "Close probe of " << agent_name
-                      << ": peer still holds our old connection; sending CLOSE_REQ";
-            uint64_t unused = 0;
-            nixl_status_t req_status =
-                mailboxRdma(dest,
-                            nixlLibfabricMailbox::remoteDoorbellAddr(tomb.addr, mr_virt_addr_),
-                            tomb.key,
-                            nixlMakeCloseReqImm(tomb.slot, tomb.gen),
-                            std::max(remaining, std::chrono::milliseconds(1)),
-                            unused);
-            if (req_status != NIXL_SUCCESS) {
-                NIXL_INFO << "CLOSE_REQ to " << agent_name << " got status " << req_status
-                          << "; treating the peer as having no entry for us";
-                return NIXL_SUCCESS;
-            }
-            close_req_sent = true;
+        if (ret != -FI_EAGAIN) {
+            NIXL_ERROR << "Close probe of " << agent_name << " failed: " << fi_strerror(-ret);
+            return give_up();
         }
-        if (Clock::now() >= deadline) {
-            NIXL_ERROR << "Peer " << agent_name << " still holds our old connection (state "
-                       << nixlLibfabricMailbox::stateName(state) << ") after "
+        if (!progress_thread_enabled_) {
+            rail0.progressCompletionQueue();
+        }
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            NIXL_ERROR << "Peer " << agent_name << " still holds our old connection after "
                        << close_probe_timeout_.count()
                        << " ms; not re-adding it, to avoid a provider abort on the peer";
-            std::lock_guard<std::mutex> lock(connection_state_mutex_);
-            if (!connections_.count(agent_name)) {
-                rail0.removeAddress(dest);
-            }
-            return NIXL_ERR_BACKEND;
+            return give_up();
         }
-        std::this_thread::sleep_for(backoff);
-        backoff = std::min(backoff * 2, kProbeMaxBackoff);
+        if (now - attempt_start >= kProbeRetrigger) {
+            // This entry's trigger reached a peer that still held its old entry for us. Swap in a
+            // fresh entry, whose trigger the peer answers once it has removed us.
+            std::lock_guard<std::mutex> lock(connection_state_mutex_);
+            if (connections_.count(agent_name)) {
+                // The peer connected to us meanwhile, which it does only from a fresh entry
+                rail0.unwatchReceives(dest);
+                return NIXL_SUCCESS;
+            }
+            bool reinserted = false;
+            status = rail0.reinsertQuietAddress(ctrl_endpoint.data(), dest, reinserted);
+            if (status != NIXL_SUCCESS) {
+                rail0.unwatchReceives(dest);
+                return NIXL_ERR_BACKEND;
+            }
+            triggers += reinserted ? 1 : 0;
+            attempt_start = now;
+        }
+        std::this_thread::sleep_for(kProbePoll);
     }
 }

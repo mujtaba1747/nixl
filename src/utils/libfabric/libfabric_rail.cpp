@@ -40,13 +40,9 @@
  * runtimes reject it with -FI_ENOPROTOOPT. Remove once all builds use libfabric >= 2.5 headers.
  */
 #define NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV (-FI_PROV_SPECIFIC_EFA + 8)
-// Same reasoning for FI_OPT_EFA_HOMOGENEOUS_PEERS (libfabric >= 1.22 headers).
-#define NIXL_OPT_EFA_HOMOGENEOUS_PEERS (-FI_PROV_SPECIFIC_EFA + 7)
 #ifdef HAVE_FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV
 static_assert(NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV == FI_OPT_EFA_USE_UNSOLICITED_WRITE_RECV,
               "NIXL_OPT_EFA_USE_UNSOLICITED_WRITE_RECV does not match libfabric's value");
-static_assert(NIXL_OPT_EFA_HOMOGENEOUS_PEERS == FI_OPT_EFA_HOMOGENEOUS_PEERS,
-              "NIXL_OPT_EFA_HOMOGENEOUS_PEERS does not match libfabric's value");
 #endif
 
 namespace {
@@ -113,7 +109,6 @@ RequestPool::release(nixlLibfabricReq *req) const {
     req->chunk_offset = 0;
     req->chunk_size = 0;
     req->completion_callback = nullptr;
-    req->expect_error = false;
     memset(&req->ctx, 0, sizeof(fi_context));
 
     // Use pool_index instead of pointer arithmetic for deque compatibility
@@ -428,8 +423,7 @@ DataRequestPool::allocate(nixlLibfabricReq::OpType op_type, uint32_t req_id) {
 nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
                                      const std::string &provider,
                                      uint16_t id,
-                                     enum fi_hmem_iface runtime,
-                                     bool homogeneous_peers)
+                                     enum fi_hmem_iface runtime)
     : rail_id(id),
       device_name(device),
       provider_name(provider),
@@ -653,27 +647,6 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             } else {
                 NIXL_INFO << "Set RNR retry to infinite (7) for rail " << rail_id;
             }
-
-            // The close exchange RDMA-reads a peer's mailbox through a freshly inserted
-            // address while the peer may still hold its old entry for us. Without this option
-            // the EFA provider holds RMA to a new peer until that peer re-sends its provider
-            // handshake, which a peer with an old entry never does, so the read would hang.
-            if (homogeneous_peers) {
-                const bool homogeneous = true;
-                ret = fi_setopt(&endpoint->fid,
-                                FI_OPT_ENDPOINT,
-                                NIXL_OPT_EFA_HOMOGENEOUS_PEERS,
-                                &homogeneous,
-                                sizeof(homogeneous));
-                if (ret) {
-                    NIXL_WARN << "fi_setopt FI_OPT_EFA_HOMOGENEOUS_PEERS failed for rail "
-                              << rail_id << ": " << fi_strerror(-ret)
-                              << " - AV cleanup on disconnect is disabled";
-                } else {
-                    homogeneous_peers_ = true;
-                    NIXL_DEBUG << "Set FI_OPT_EFA_HOMOGENEOUS_PEERS for rail " << rail_id;
-                }
-            }
         }
 
         // Enable endpoint for this rail
@@ -846,11 +819,6 @@ nixlLibfabricRail::setCloseCallback(std::function<void(uint64_t, const std::stri
 }
 
 void
-nixlLibfabricRail::setCloseReqCallback(std::function<void(uint64_t)> callback) {
-    closeReqCallback = std::move(callback);
-}
-
-void
 nixlLibfabricRail::setXferErrorCallback(
     std::function<void(uint16_t, uint32_t, uint32_t)> callback) {
     xferErrorCallback = callback;
@@ -873,6 +841,9 @@ nixlLibfabricRail::progressCompletionQueue() {
 
         // Non-blocking read (used by progress thread or fallback)
         ret = fi_cq_readfrom(cq, completions, NIXL_LIBFABRIC_CQ_BATCH_SIZE, src_addrs);
+        if (ret > 0 && rx_watch_count_.load(std::memory_order_acquire) > 0) {
+            noteWatchedReceives(src_addrs, ret);
+        }
 
         if (ret < 0 && ret != -FI_EAGAIN) {
             // Handle error - but be careful about fi_cq_readerr
@@ -883,18 +854,6 @@ nixlLibfabricRail::progressCompletionQueue() {
     // CQ lock released here - completion is now local data
 
     if (ret < 0 && ret != -FI_EAGAIN) {
-        nixlLibfabricReq *err_req = (err_ret > 0 && err_entry.op_context) ?
-            findRequestFromContext(err_entry.op_context) :
-            nullptr;
-        if (err_req && err_req->in_use && err_req->expect_error) {
-            NIXL_DEBUG << "Expected CQ error on rail " << rail_id << ": "
-                       << fi_strerror(err_entry.err) << " prov_errno: " << err_entry.prov_errno;
-            if (err_req->completion_callback) {
-                err_req->completion_callback(NIXL_ERR_BACKEND);
-            }
-            releaseRequest(err_req);
-            return NIXL_SUCCESS;
-        }
         NIXL_ERROR << "fi_cq_readfrom returned error " << ret << " on rail " << rail_id << ": "
                    << fi_strerror(-ret);
         if (err_ret > 0) {
@@ -1221,14 +1180,6 @@ nixlLibfabricRail::processRemoteWriteCompletion(struct fi_cq_data_entry *comp,
 
     // For remote write completions, we don't need to post a new receive
     // The write operation doesn't consume a receive buffer
-    if (msg_type == NIXL_LIBFABRIC_MSG_CLOSE_REQ) {
-        if (closeReqCallback) {
-            closeReqCallback(comp->data);
-        } else {
-            NIXL_WARN << "No CLOSE_REQ callback set on rail " << rail_id << "; dropping it";
-        }
-        return NIXL_SUCCESS;
-    }
     if (msg_type == NIXL_LIBFABRIC_MSG_TRANSFER) {
         const uint32_t agent_idx = resolveSourceAddress(src_addr);
         if (agent_idx == kUnknownAgentIdx) {
@@ -1986,6 +1937,86 @@ nixlLibfabricRail::insertAddress(const void *addr,
         mapSourceAddress(*fi_addr_out, agent_idx);
     }
 
+    return NIXL_SUCCESS;
+}
+
+int
+nixlLibfabricRail::injectWrite(const void *buf,
+                               size_t len,
+                               fi_addr_t dest,
+                               uint64_t remote_addr,
+                               uint64_t remote_key) const {
+    const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+    return static_cast<int>(fi_inject_write(endpoint, buf, len, dest, remote_addr, remote_key));
+}
+
+void
+nixlLibfabricRail::watchReceives(fi_addr_t fi_addr) const {
+    const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+    const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
+    if (rx_watch_.emplace(fi_addr, false).second) {
+        rx_watch_count_.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void
+nixlLibfabricRail::unwatchReceives(fi_addr_t fi_addr) const {
+    const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
+    if (rx_watch_.erase(fi_addr)) {
+        rx_watch_count_.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+void
+nixlLibfabricRail::noteWatchedReceives(const fi_addr_t *src_addrs, int count) const {
+    const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
+    for (int i = 0; i < count; ++i) {
+        auto it = rx_watch_.find(src_addrs[i]);
+        if (it != rx_watch_.end()) {
+            it->second = true;
+        }
+    }
+}
+
+nixl_status_t
+nixlLibfabricRail::reinsertQuietAddress(const void *addr,
+                                        fi_addr_t &fi_addr,
+                                        bool &reinserted) const {
+    reinserted = false;
+    // Under ep_mutex_ no completion can be read in between: a completion from this address
+    // has either been noted already or is read after the swap, from the new entry.
+    const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
+    {
+        const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
+        auto it = rx_watch_.find(fi_addr);
+        if (it != rx_watch_.end() && it->second) {
+            return NIXL_SUCCESS; // the peer has talked to this entry: keep it
+        }
+    }
+    fi_addr_t old_addr = fi_addr;
+    int ret = fi_av_remove(av, &old_addr, 1, 0);
+    if (ret != 0) {
+        NIXL_ERROR << "fi_av_remove failed on rail " << rail_id << ": " << fi_strerror(-ret);
+        return NIXL_ERR_BACKEND;
+    }
+    fi_addr_t new_addr = FI_ADDR_UNSPEC;
+    ret = fi_av_insert(av, addr, 1, &new_addr, 0, NULL);
+    {
+        const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
+        if (rx_watch_.erase(old_addr)) {
+            rx_watch_count_.fetch_sub(1, std::memory_order_release);
+        }
+        if (ret == 1 && rx_watch_.emplace(new_addr, false).second) {
+            rx_watch_count_.fetch_add(1, std::memory_order_release);
+        }
+    }
+    if (ret != 1) {
+        NIXL_ERROR << "fi_av_insert failed on rail " << rail_id << ": " << fi_strerror(-ret);
+        fi_addr = FI_ADDR_UNSPEC;
+        return NIXL_ERR_BACKEND;
+    }
+    fi_addr = new_addr;
+    reinserted = true;
     return NIXL_SUCCESS;
 }
 

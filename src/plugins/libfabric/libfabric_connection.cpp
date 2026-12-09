@@ -22,8 +22,7 @@ nixlLibfabricConnection::nixlLibfabricConnection(const std::string &remote_agent
                                                  size_t agent_index)
     : agent_index_(agent_index),
       remoteAgent_(remote_agent),
-      overall_state_(ConnectionState::DISCONNECTED),
-      my_slot_(nixlLibfabricMailbox::kNoSlot) {}
+      overall_state_(ConnectionState::DISCONNECTED) {}
 
 nixl_status_t
 nixlLibfabricConnection::establish() {

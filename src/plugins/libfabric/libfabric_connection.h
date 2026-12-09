@@ -63,21 +63,20 @@ struct nixlLibfabricConnection : public nixlBackendConnMD {
      * unless noted.
      */
     enum class CloseState { OPEN, DRAINING, AWAIT_ACK, ACKING, REMOVED };
-    enum class CloseRole { NONE, CLOSER, RESPONDER, FORCED };
+    enum class CloseRole { NONE, CLOSER, RESPONDER };
 
-    // Our close mailbox slot for this peer, sent in our handshake. kNoSlot if none was free.
-    uint32_t my_slot_;
+    // Generation of this connection, sent in our handshake and close messages; 0 if we do not
+    // release our AV entries for this peer.
     uint32_t my_gen_ = 0;
 
-    // The peer's mailbox and its slot for us, from its handshake or close message (under
-    // handshake_mutex_). known: the peer told us; valid: it can release its side (it has a
-    // slot), so we may remove ours and later probe its word.
+    // The peer's mailbox and its gen for this connection, from its handshake or close message
+    // (under handshake_mutex_). known: the peer told us; valid: it releases its side too (gen
+    // is nonzero), so we may remove ours and probe its mailbox before reconnecting.
     struct PeerMailbox {
         bool known = false;
         bool valid = false;
         uint64_t addr = 0;
         uint64_t key = 0;
-        uint32_t slot = 0;
         uint32_t gen = 0;
     };
     PeerMailbox peer_mbx_;

@@ -35,9 +35,8 @@
 //                 Included when the peer hasn't sent us a handshake yet,
 //                 meaning they likely don't have our endpoint addresses.
 //   "mbx_addr", "mbx_key" : uint64 = our close mailbox (version 3, see libfabric_close.cpp)
-//   "mbx_slot", "mbx_gen" : uint32 = our mailbox slot for this connection and its gen;
-//                 slot is nixlLibfabricMailbox::kNoSlot when we cannot release our AV entries
-//                 for this peer (AV cleanup disabled or no free slot).
+//   "mbx_gen"  : uint32 = generation of this connection; 0 when we do not release our AV
+//                 entries for this peer (AV cleanup disabled).
 //
 // Protocol version 1 sent "idx" (the agent index for imm_data) instead of "ver". It is not
 // interoperable with version 2, so the version check rejects it at connection setup.
@@ -69,14 +68,12 @@ nixlLibfabricEngine::sendHandshakeTo(const nixlLibfabricConnection &conn) const 
     if (has_conn) {
         sd.addStr(NIXL_HANDSHAKE_TAG_CONN, piggybacked_conn_info);
     }
-    const bool has_mbx = av_cleanup_enabled_ && conn.my_slot_ != nixlLibfabricMailbox::kNoSlot;
+    const bool has_mbx = av_cleanup_enabled_ && conn.my_gen_ != 0;
     const uint64_t mbx_addr = has_mbx ? mailbox_.baseAddr() : 0;
     const uint64_t mbx_key = has_mbx ? mailbox_.key() : 0;
-    const uint32_t mbx_slot = has_mbx ? conn.my_slot_ : nixlLibfabricMailbox::kNoSlot;
     const uint32_t mbx_gen = has_mbx ? conn.my_gen_ : 0;
     sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_ADDR, &mbx_addr, sizeof(mbx_addr));
     sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_KEY, &mbx_key, sizeof(mbx_key));
-    sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_SLOT, &mbx_slot, sizeof(mbx_slot));
     sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_GEN, &mbx_gen, sizeof(mbx_gen));
     std::string payload = sd.exportStr();
 
@@ -194,8 +191,6 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
             NIXL_SUCCESS ||
         sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_KEY, &peer_mbx.key, sizeof(peer_mbx.key)) !=
             NIXL_SUCCESS ||
-        sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_SLOT, &peer_mbx.slot, sizeof(peer_mbx.slot)) !=
-            NIXL_SUCCESS ||
         sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_GEN, &peer_mbx.gen, sizeof(peer_mbx.gen)) !=
             NIXL_SUCCESS) {
         NIXL_ERROR << "Handshake from '" << peer_agent_name << "' is missing its mailbox fields";
@@ -203,12 +198,12 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
     }
     // Both sides must be able to release their entries, or neither does.
     peer_mbx.known = true;
-    peer_mbx.valid = av_cleanup_enabled_ && peer_mbx.slot != nixlLibfabricMailbox::kNoSlot;
+    peer_mbx.valid = av_cleanup_enabled_ && peer_mbx.gen != 0;
 
     NIXL_DEBUG << "Received handshake from peer '" << peer_agent_name
                << "' proto_ver=" << peer_proto_ver
                << " piggybacked_conn_info_len=" << piggybacked_conn_info.size()
-               << " mbx_slot=" << peer_mbx.slot;
+               << " mbx_gen=" << peer_mbx.gen;
 
     // Process the decoded handshake.
     std::shared_ptr<nixlLibfabricConnection> conn;

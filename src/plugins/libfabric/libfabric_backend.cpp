@@ -879,14 +879,8 @@ nixlLibfabricEngine::disconnect(const std::string &remote_agent) {
     if (exchange) {
         // Both sides release their AV entries; returns without waiting (libfabric_close.cpp)
         startCloseLocked(conn, nixlLibfabricConnection::CloseRole::CLOSER);
-    } else if (conn->my_slot_ != nixlLibfabricMailbox::kNoSlot) {
-        // No exchange possible (the peer cannot release its side): keep our entries, as
-        // before, and only give the mailbox slot back.
-        std::lock_guard<std::mutex> clk(close_mutex_);
-        slot_owner_.erase(conn->my_slot_);
-        mailbox_.set(conn->my_slot_, conn->my_gen_, nixlLibfabricMailbox::State::FREE);
-        mailbox_.freeSlot(conn->my_slot_);
     }
+    // Otherwise the peer cannot release its side: keep our entries, as before.
     return status;
 }
 
@@ -926,22 +920,11 @@ nixlLibfabricEngine::createAgentConnection(
 
     conn->rail_remote_addr_list_.reserve(rail_manager_.getNumRails());
 
-    // A mailbox slot holds our close state for this peer, so the peer can read it before it
-    // reconnects (libfabric_close.cpp). Without one we could not release our entries safely, so
-    // refuse the connection rather than leak entries that the next one would collide with.
+    // A nonzero gen tells the peer we release our entries on disconnect (libfabric_close.cpp)
     const bool use_mailbox = av_cleanup_enabled_ && agent_name != localAgent;
-    if (use_mailbox && !mailbox_.allocSlot(conn->my_slot_, conn->my_gen_)) {
-        NIXL_ERROR << "No free close mailbox slot for " << agent_name << " ("
-                   << mailbox_.numSlots() << " in use); raise close_mailbox_slots";
-        return NIXL_ERR_BACKEND;
+    if (use_mailbox) {
+        conn->my_gen_ = mailbox_.nextGen();
     }
-    auto release_slot = [this, &conn]() {
-        if (conn->my_slot_ != nixlLibfabricMailbox::kNoSlot) {
-            mailbox_.set(conn->my_slot_, conn->my_gen_, nixlLibfabricMailbox::State::FREE);
-            mailbox_.freeSlot(conn->my_slot_);
-            conn->my_slot_ = nixlLibfabricMailbox::kNoSlot;
-        }
-    };
 
     // Process all rails in one operation
     // The AV insert must happen before sendHandshakeTo() further down the call chain:
@@ -957,13 +940,11 @@ nixlLibfabricEngine::createAgentConnection(
             // Entries inserted before the failure would otherwise leak.
             rail_manager_.removeAllAddresses(conn->rail_remote_addr_list_);
         }
-        release_slot();
         return data_status;
     }
 
     if (use_mailbox) {
         std::lock_guard<std::mutex> clk(close_mutex_);
-        slot_owner_[conn->my_slot_] = agent_name;
         // A new connection supersedes what we remembered about the old one.
         tombstones_.erase(agent_name);
         closed_by_peer_.erase(agent_name);

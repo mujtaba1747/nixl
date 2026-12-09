@@ -229,7 +229,7 @@ private:
      * Close exchange (libfabric_close.cpp). Lock order: connection_state_mutex_, then
      * close_mutex_, then cm_mutex_ / pending_handshake_mutex_ / a connection's handshake_mutex_.
      */
-    bool av_cleanup_enabled_ = false; // all rails accepted FI_OPT_EFA_HOMOGENEOUS_PEERS
+    bool av_cleanup_enabled_ = false; // disconnect releases AV entries on both sides
     bool mr_virt_addr_ = true; // rail 0 uses FI_MR_VIRT_ADDR (remote addresses are virtual)
     std::chrono::milliseconds close_timeout_{NIXL_LIBFABRIC_DEFAULT_CLOSE_TIMEOUT_MS};
     std::chrono::milliseconds close_probe_timeout_{NIXL_LIBFABRIC_DEFAULT_CLOSE_PROBE_TIMEOUT_MS};
@@ -246,8 +246,6 @@ private:
     // Peers that closed on us while our app may still hold their metadata: posts to them
     // fail with NIXL_ERR_REMOTE_DISCONNECT until the app invalidates or reloads them
     std::unordered_set<std::string> closed_by_peer_;
-    // Our mailbox slot -> agent name, to validate CLOSE_REQ
-    std::unordered_map<uint32_t, std::string> slot_owner_;
     // Peer mailboxes from handshakes that arrived before the connection existed
     // (under pending_handshake_mutex_)
     std::unordered_map<std::string, nixlLibfabricConnection::PeerMailbox> pending_peer_mbx_;
@@ -419,9 +417,6 @@ private:
     processCloseMessage(uint64_t msg_type,
                         const std::string &peer_name,
                         const nixlLibfabricConnection::PeerMailbox &peer_mbx);
-    // Progress thread: CLOSE_REQ (RDMA write with imm) received.
-    void
-    handleCloseReq(uint64_t imm_data);
     // CM thread: advance every open close.
     void
     driveCloses();
@@ -434,19 +429,12 @@ private:
     // Reconnect side: wait for our own close of agent_name to finish.
     nixl_status_t
     awaitLocalClose(const std::string &agent_name);
-    // Reconnect side: RDMA-read the peer's state word for us until it has removed us.
+    // Reconnect side: wait until the peer holds no old entry for us (its provider answers a
+    // fresh address of ours with a handshake).
     nixl_status_t
     probePeerRemoved(const std::string &agent_name,
                      const std::array<char, LF_EP_NAME_MAX_LEN> &ctrl_endpoint,
                      const nixlLibfabricConnection::PeerMailbox &tomb);
-    // One 8-byte RDMA read (or write with imm if imm != 0) on rail 0; waits up to timeout.
-    nixl_status_t
-    mailboxRdma(fi_addr_t dest,
-                uint64_t remote_addr,
-                uint64_t remote_key,
-                uint64_t imm,
-                std::chrono::milliseconds timeout,
-                uint64_t &word_out);
     // Status for a post to an agent that has no live connection.
     nixl_status_t
     missingConnStatus(const std::string &agent_name) const;

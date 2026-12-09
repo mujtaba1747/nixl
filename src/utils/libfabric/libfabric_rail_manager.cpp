@@ -24,6 +24,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <numaif.h>
 
 #include <numa.h>
@@ -227,20 +228,6 @@ nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold)
     NIXL_DEBUG << "Got " << all_devices.size()
                << " network devices from topology for provider=" << selected_provider_name;
 
-    // Rails are created here, before init() sees the backend params, so this option can only
-    // come from the environment: NIXL_LIBFABRIC_HOMOGENEOUS_PEERS=0 turns it off.
-    std::string homogeneous_peers;
-    if (LibfabricUtils::getCustomStringParam(nixl_b_params_t{},
-                                             "homogeneous_peers",
-                                             homogeneous_peers) == NIXL_SUCCESS) {
-        std::transform(homogeneous_peers.begin(),
-                       homogeneous_peers.end(),
-                       homogeneous_peers.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
-        homogeneous_peers_ = !(homogeneous_peers == "0" || homogeneous_peers == "false" ||
-                               homogeneous_peers == "no" || homogeneous_peers == "off");
-    }
-    NIXL_DEBUG << "homogeneous_peers=" << homogeneous_peers_;
 
     // Create rails with selected provider - throw on failure
     nixl_status_t rail_status = createRails(all_devices, selected_provider_name);
@@ -397,8 +384,7 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
             rails_.emplace_back(std::make_unique<nixlLibfabricRail>(efa_devices[i],
                                                                     provider_name,
                                                                     static_cast<uint16_t>(i),
-                                                                    runtime_,
-                                                                    homogeneous_peers_));
+                                                                    runtime_));
 
             // Initialize EFA device mapping
             efa_device_to_rail_map[efa_devices[i]] = i;
@@ -1069,7 +1055,15 @@ nixl_status_t
 nixlLibfabricRailManager::removeAllAddresses(
     const std::unordered_map<size_t, std::vector<fi_addr_t>> &fi_addrs) {
     nixl_status_t overall_status = NIXL_SUCCESS;
+    // Rail 0 last: a peer's reconnect probe runs on rail 0 only, and a fresh answer there must
+    // mean that no rail still holds an old entry.
+    std::vector<size_t> order;
     for (const auto &[rail_id, addrs] : fi_addrs) {
+        order.push_back(rail_id);
+    }
+    std::sort(order.begin(), order.end(), std::greater<size_t>());
+    for (size_t rail_id : order) {
+        const auto &addrs = fi_addrs.at(rail_id);
         if (rail_id >= rails_.size()) {
             NIXL_ERROR << "removeAllAddresses: no rail " << rail_id;
             overall_status = NIXL_ERR_INVALID_PARAM;
@@ -1086,19 +1080,6 @@ nixlLibfabricRailManager::removeAllAddresses(
         }
     }
     return overall_status;
-}
-
-bool
-nixlLibfabricRailManager::homogeneousPeers() const {
-    if (rails_.empty()) {
-        return false;
-    }
-    for (const auto &rail : rails_) {
-        if (!rail->homogeneousPeers()) {
-            return false;
-        }
-    }
-    return true;
 }
 
 nixl_status_t

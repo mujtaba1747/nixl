@@ -200,9 +200,6 @@ public:
     nixl_status_t
     removeAllAddresses(const std::unordered_map<size_t, std::vector<fi_addr_t>> &fi_addrs);
 
-    /** True if every rail accepted FI_OPT_EFA_HOMOGENEOUS_PEERS (required by the close probe). */
-    bool
-    homogeneousPeers() const;
 
     /** Single-pass transfer preparation and submission with automatic striping/round-robin
      * @param op_type Operation type (WRITE or READ)
@@ -400,9 +397,6 @@ private:
     enum class DmabufMappingMode { Auto, ForcePcie, ForceDefault, Off };
     DmabufMappingMode dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
 
-    // Request FI_OPT_EFA_HOMOGENEOUS_PEERS on every rail (env NIXL_LIBFABRIC_HOMOGENEOUS_PEERS,
-    // default true)
-    bool homogeneous_peers_ = true;
 
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;
