@@ -1438,9 +1438,18 @@ nixlLibfabricRail::drainPostQueue() {
     // drain the queue up to configured limit,
     // to ensure requests from other rails do not wait too much time
     size_t post_req_count = 0;
-    while (post_req_count < POST_MAX_BATCH_SIZE && post_ring_.pop(pr)) {
+    auto next = [&]() {
+        if (stalled_post_) {
+            pr = *stalled_post_;
+            stalled_post_.reset();
+            return true;
+        }
+        return post_ring_.pop(pr);
+    };
+    while (post_req_count < POST_MAX_BATCH_SIZE && next()) {
         ++post_req_count;
         int ret = -FI_EAGAIN;
+        unsigned eagain_polls = 0;
 
 #if HAVE_CUDA
         if (pr.is_cuda_vram) {
@@ -1537,8 +1546,20 @@ nixlLibfabricRail::drainPostQueue() {
             }
 
             if (ret == -FI_EAGAIN) {
+                if (++eagain_polls > POST_MAX_EAGAIN_POLLS) {
+                    break;
+                }
                 pollForCompletions();
             }
+        }
+
+        if (ret == -FI_EAGAIN) {
+            // Still refused: leave it (and what queues behind it, in order) for the next round
+            // instead of spinning here. The provider may be waiting for something only another
+            // rail's progress brings, e.g. both sides' first WRITEs to fresh peers wait for
+            // each other's provider handshake, each on a different rail.
+            stalled_post_ = pr;
+            return NIXL_SUCCESS;
         }
 
         if (ret != 0) {

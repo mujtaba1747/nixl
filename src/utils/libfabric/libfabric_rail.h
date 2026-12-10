@@ -24,6 +24,7 @@
 #include <string>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <atomic>
 #include <thread>
@@ -644,10 +645,14 @@ private:
     // Lock-free MPSC ring: main thread pushes, PT pops and posts
     using post_ring_t = MpscRing<nixlLibfabricPostRequest>;
     post_ring_t post_ring_;
+    // A post the provider kept refusing (FI_EAGAIN); the PT retries it before the ring
+    std::optional<nixlLibfabricPostRequest> stalled_post_;
 
     // the post/poll interleave ratio constants
     static constexpr size_t POST_MAX_BATCH_SIZE = 256;
     static constexpr size_t POST_POLL_INTERLEAVE_RATIO = 32;
+    // FI_EAGAIN retries (each after polling this rail's CQ) before drainPostQueue moves on
+    static constexpr unsigned POST_MAX_EAGAIN_POLLS = 64;
 
     // Whether a progress thread is handling CQ draining
     bool progress_thread_enabled_ = false;
