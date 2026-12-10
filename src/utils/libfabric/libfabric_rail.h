@@ -668,7 +668,6 @@ private:
     // EQ: read on idle progress calls and on one busy call in kEqPollEvery + 1
     static constexpr uint32_t kEqPollEvery = 63;
     mutable std::atomic<uint32_t> eq_poll_tick_{0};
-    mutable std::atomic<uint64_t> peer_gone_events_{0};
     void
     pollEventQueue() const;
 

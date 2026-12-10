@@ -649,8 +649,8 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
         }
 
         // Without an EQ the EFA provider abort()s the process on any error in its internal
-        // operations, including a handshake to a peer that has exited. With one, it reports
-        // them here (see pollEventQueue()).
+        // operations, with nothing logged. With one, it reports them here so we can log the
+        // error before stopping the process (see pollEventQueue()).
         if (provider_name == "efa" && !control_only_) {
             struct fi_eq_attr eq_attr = {};
             eq_attr.wait_obj = FI_WAIT_NONE;
@@ -2071,20 +2071,11 @@ nixlLibfabricRail::pollEventQueue() const {
         if (fi_eq_readerr(eq, &err, 0) < 0) {
             return;
         }
-        if (isPeerGoneError(err.prov_errno)) {
-            // An internal provider operation (e.g. a handshake trigger) to a peer that has gone
-            // away. The peer is not named; whoever was waiting on it times out or fails.
-            peer_gone_events_.fetch_add(1, std::memory_order_release);
-            NIXL_WARN << "EFA provider could not reach a peer on rail " << rail_id << ": "
-                      << fi_strerror(err.err) << " (EFA prov_errno " << err.prov_errno << ")";
-            continue;
-        }
-        // Anything else is a provider fault NIXL cannot recover from; fail as the provider
-        // would have without an EQ.
-        NIXL_ERROR << "EFA provider internal error on rail " << rail_id << ": "
+        // An error in one of the provider's internal operations (e.g. a handshake trigger).
+        // Without an EQ the provider would have aborted; keep that, but say what happened.
+        NIXL_FATAL << "EFA provider internal error on rail " << rail_id << ": "
                    << fi_strerror(err.err) << " (EFA prov_errno " << err.prov_errno
-                   << "); aborting";
-        std::abort();
+                   << (isPeerGoneError(err.prov_errno) ? ", peer unreachable" : "") << ")";
     }
 }
 
