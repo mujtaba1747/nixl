@@ -312,8 +312,9 @@ public:
         NOTIFICATION, ///< User notification message
         HANDSHAKE, ///< Peer-idx assignment (NIXL_LIBFABRIC_MSG_HANDSHAKE)
         XFER_ERROR, ///< Batch had unpostable writes (NIXL_LIBFABRIC_MSG_XFER_ERROR)
-        CLOSE, ///< Ask the peer to drop us (NIXL_LIBFABRIC_MSG_CLOSE)
-        CLOSE_ACK, ///< Answer to CLOSE (NIXL_LIBFABRIC_MSG_CLOSE_ACK)
+        DISCONNECT, ///< Close exchange, efa-direct only (NIXL_LIBFABRIC_MSG_DISCONNECT)
+        DISCONNECT_ACK, ///< Close exchange, efa-direct only (NIXL_LIBFABRIC_MSG_DISCONNECT_ACK)
+        DISCONNECT_DONE, ///< Close exchange, efa-direct only (NIXL_LIBFABRIC_MSG_DISCONNECT_DONE)
     };
     /** Send control message via control rail
      * @param msg_type Type of control message

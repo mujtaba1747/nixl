@@ -54,3 +54,11 @@ libfabric_close_2node_test = executable('libfabric_close_2node_test',
         include_directories: libfabric_test_include_directories,
         cpp_args: ['-DHAVE_LIBFABRIC'],
         install: false)
+
+# Two-node disconnect/reconnect stress with injected lags; run by hand (see the file header).
+libfabric_disconnect_stress_test = executable('libfabric_disconnect_stress_test',
+        'libfabric_disconnect_stress_test.cpp',
+        dependencies: libfabric_backend_test_dep,
+        include_directories: libfabric_test_include_directories + [include_directories('../../../../src/plugins/libfabric')],
+        cpp_args: ['-DHAVE_LIBFABRIC'],
+        install: false)

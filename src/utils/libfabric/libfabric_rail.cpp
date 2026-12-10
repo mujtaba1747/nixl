@@ -1227,7 +1227,9 @@ nixlLibfabricRail::processRecvCompletion(struct fi_cq_data_entry *comp, fi_addr_
         } else {
             NIXL_WARN << "No handshake callback set; dropping handshake message";
         }
-    } else if (msg_type == NIXL_LIBFABRIC_MSG_CLOSE || msg_type == NIXL_LIBFABRIC_MSG_CLOSE_ACK) {
+    } else if (msg_type == NIXL_LIBFABRIC_MSG_DISCONNECT ||
+               msg_type == NIXL_LIBFABRIC_MSG_DISCONNECT_ACK ||
+               msg_type == NIXL_LIBFABRIC_MSG_DISCONNECT_DONE) {
         // Like a handshake, a close message names its sender in the payload.
         if (closeCallback) {
             std::string payload(static_cast<const char *>(req->buffer), comp->len);

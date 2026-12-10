@@ -236,34 +236,58 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
     }
 
     if (!conn) {
+        if (piggybacked_conn_info.empty()) {
+            // A reply (has_conn=0) answers a handshake we sent, and we send one only from a
+            // live connection. With none left it answers one we have since closed: applying it
+            // to our next connection would let us post before the peer has our new entries.
+            NIXL_INFO << "Dropping handshake reply from '" << peer_agent_name
+                      << "': it answers a connection we have closed";
+            return;
+        }
         {
-            // We are still removing our old entries for this peer: answer once that is done,
-            // so the new connection cannot get entries that are about to be removed. The peer
-            // posts nothing until our answer arrives. removeClosed() replays it.
-            std::lock_guard<std::mutex> clk(close_mutex_);
-            if (closing_.count(peer_agent_name)) {
-                NIXL_INFO << "Handshake from '" << peer_agent_name
-                          << "' while our close of it is still open; answering once it is done";
-                deferred_handshakes_[peer_agent_name] = raw_payload;
-                return;
+            // Check and buffer under connection_state_mutex_: createAgentConnection drains the
+            // buffer under it, so a handshake buffered after our own load created the
+            // connection would stay behind and be applied to the next one.
+            std::lock_guard<std::mutex> lock(connection_state_mutex_);
+            auto cit = connections_.find(peer_agent_name);
+            if (cit != connections_.end() && cit->second) {
+                conn = cit->second; // our own load created it meanwhile
+            } else {
+                // We are still removing our old entries for this peer: answer once that is
+                // done, so the new connection cannot get entries that are about to be removed.
+                // The peer posts nothing until our answer arrives. finishClose() replays it.
+                {
+                    std::lock_guard<std::mutex> clk(close_mutex_);
+                    auto it = closing_.find(peer_agent_name);
+                    if (it != closing_.end()) {
+                        bool stale = false;
+                        {
+                            std::lock_guard<std::mutex> hlk(it->second->handshake_mutex_);
+                            const auto &old_gen = it->second->peer_gen_;
+                            stale = peer_gen.valid && old_gen.known && old_gen.valid &&
+                                old_gen.gen == peer_gen.gen;
+                        }
+                        if (stale) {
+                            NIXL_INFO << "Dropping handshake from '" << peer_agent_name
+                                      << "' for the connection we are closing";
+                            return;
+                        }
+                        NIXL_INFO << "Handshake from '" << peer_agent_name
+                                  << "' while our close of it is still open; answering once it "
+                                     "is done";
+                        deferred_handshakes_[peer_agent_name] = raw_payload;
+                        return;
+                    }
+                }
+                std::lock_guard<std::mutex> plk(pending_handshake_mutex_);
+                pending_peer_gen_[peer_agent_name] = peer_gen;
+                pending_inbound_handshakes_.insert(peer_agent_name);
+                NIXL_DEBUG << "Buffered handshake from not-yet-known peer '" << peer_agent_name
+                           << "'; will apply on createAgentConnection";
             }
         }
-        applyPeerGen(peer_agent_name, peer_gen);
-        {
-            std::lock_guard<std::mutex> plk(pending_handshake_mutex_);
-            pending_inbound_handshakes_.insert(peer_agent_name);
-            NIXL_DEBUG << "Buffered handshake from not-yet-known peer '" << peer_agent_name
-                       << "'; will apply on createAgentConnection";
-        }
 
-        if (piggybacked_conn_info.empty()) {
-            // Code should not reach here. When piggybacked_conn_info is empty, the handshake
-            // source should have received a handshake message from this side, which means
-            // a connection ('conn' above) should have been created.
-            NIXL_ERROR << "Connection not found for peer agent: " << peer_agent_name
-                       << ", and no piggybacked_conn_info provided in handshake";
-            return;
-        } else {
+        if (!conn) {
             nixl_status_t load_status = loadRemoteConnInfoImpl(
                 peer_agent_name, piggybacked_conn_info, /*from_handshake=*/true);
             if (load_status != NIXL_SUCCESS) {
@@ -274,7 +298,8 @@ nixlLibfabricEngine::handleHandshake(const std::string &raw_payload) {
             return; // loadRemoteConnInfo will take care of draining the
                     // buffered handshake as part of connection creation.
         }
-    } else {
+    }
+    {
         {
             std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
             conn->peer_gen_ = peer_gen;

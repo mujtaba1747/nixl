@@ -1135,11 +1135,14 @@ nixlLibfabricRailManager::postControlMessage(
     case ControlMessageType::XFER_ERROR:
         msg_type_value = NIXL_LIBFABRIC_MSG_XFER_ERROR;
         break;
-    case ControlMessageType::CLOSE:
-        msg_type_value = NIXL_LIBFABRIC_MSG_CLOSE;
+    case ControlMessageType::DISCONNECT:
+        msg_type_value = NIXL_LIBFABRIC_MSG_DISCONNECT;
         break;
-    case ControlMessageType::CLOSE_ACK:
-        msg_type_value = NIXL_LIBFABRIC_MSG_CLOSE_ACK;
+    case ControlMessageType::DISCONNECT_ACK:
+        msg_type_value = NIXL_LIBFABRIC_MSG_DISCONNECT_ACK;
+        break;
+    case ControlMessageType::DISCONNECT_DONE:
+        msg_type_value = NIXL_LIBFABRIC_MSG_DISCONNECT_DONE;
         break;
     default:
         NIXL_ERROR << "Unknown message type";

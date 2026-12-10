@@ -1008,9 +1008,8 @@ nixlLibfabricEngine::createAgentConnection(
 
 std::optional<nixlLibfabricEngine::ControlPath>
 nixlLibfabricEngine::controlPath(const nixlLibfabricConnection &conn) const {
-    if (conn.ctrl_addr_ != FI_ADDR_UNSPEC && rail_manager_.hasControlRail()) {
-        return ControlPath{&rail_manager_.getControlRail(), conn.ctrl_addr_};
-    }
+    // Handshake, notifications and XFER_ERROR go on rail 0 (efa). Only the close exchange uses
+    // the efa-direct control rail (closePath in libfabric_close.cpp).
     auto it = conn.rail_remote_addr_list_.find(0);
     if (it == conn.rail_remote_addr_list_.end() || it->second.empty()) {
         return std::nullopt;

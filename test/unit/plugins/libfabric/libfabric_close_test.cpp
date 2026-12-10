@@ -16,10 +16,10 @@
  */
 
 // Disconnect releases the peer's AV entries on both sides (libfabric_close.cpp), and a peer
-// that reconnects afterwards still exchanges messages. Control messages travel on the efa-direct
-// control rail, which keeps no per-peer message ids, so a reconnect can never trip the efa
-// fabric's "packet already processed" abort; the close rules keep transfers off half-removed
-// entries.
+// that reconnects afterwards still exchanges messages. The close exchange travels on the
+// efa-direct control rail, and neither side sends on efa to the peer again until both have
+// removed their efa entries, so a reconnect can never trip the efa fabric's "packet already
+// processed" abort.
 
 #include <chrono>
 #include <cstdlib>
@@ -148,7 +148,7 @@ testCycles(int cycles) {
          << duration_cast<milliseconds>(steady_clock::now() - t0).count() << " ms" << endl;
 }
 
-// Both sides disconnect at once: the CLOSEs cross, and each must still finish.
+// Both sides disconnect at once: the DISCONNECTs cross, and each must still finish.
 static void
 testCrossing() {
     Pair p("CrossA", "CrossB");
@@ -184,21 +184,21 @@ testSlowPeer() {
     cout << "slow peer OK: reconnect waited " << waited.count() << " ms" << endl;
 }
 
-// A reconnects while B never heard of the close (B's app reloads nothing): B holds A's old
-// connection when A's new handshake arrives, and must drop it before answering.
+// B never sees A's DISCONNECT (test hook). A must not remove its entries on its own (that is
+// what breaks the next connection): its reload fails with an error, and B, which still holds
+// the old connection, can still reach A.
 static void
-testSupersede() {
-    Pair p("SupA", "SupB");
+testDroppedDisconnect() {
+    Pair p("DropA", "DropB");
     connectBoth(p);
     pingNotif(p.a, p.na, p.b, p.nb, "before");
-    // SupB drops A's CLOSE (test hook), so A removes on its close timeout while B keeps A's
-    // old connection; A's reload waits for its own removal, then its new handshake reaches B.
     nixl_exit_on_failure(p.a->disconnect(p.nb) == NIXL_SUCCESS, "disconnect a");
-    nixl_exit_on_failure(p.a->loadRemoteConnInfo(p.nb, p.cb) == NIXL_SUCCESS, "reload a<-b");
-    nixl_exit_on_failure(p.a->connect(p.nb) == NIXL_SUCCESS, "reconnect a->b");
-    pingNotif(p.a, p.na, p.b, p.nb, "after");
-    pingNotif(p.b, p.nb, p.a, p.na, "after-back");
-    cout << "supersede OK" << endl;
+    auto t0 = steady_clock::now();
+    nixl_status_t st = p.a->loadRemoteConnInfo(p.nb, p.cb);
+    auto waited = duration_cast<milliseconds>(steady_clock::now() - t0);
+    nixl_exit_on_failure(st != NIXL_SUCCESS, "reload succeeded while our close was unanswered");
+    pingNotif(p.b, p.nb, p.a, p.na, "still-there");
+    cout << "dropped disconnect OK: reload failed after " << waited.count() << " ms" << endl;
 }
 
 // With the exchange off, entries are kept as before and reconnect still works.
@@ -214,16 +214,16 @@ testDisabled() {
 
 int
 main(int argc, char **argv) {
-    // Engines read the hook at creation; only SlowB is affected.
-    setenv("NIXL_LIBFABRIC_TEST_DELAY_REMOVE_MS", "2000", 1);
-    setenv("NIXL_LIBFABRIC_TEST_DELAY_REMOVE_AGENT", "SlowB", 1);
-    setenv("NIXL_LIBFABRIC_TEST_DROP_CLOSE_AGENT", "SupB", 1);
+    // Engines read the hooks at creation; only SlowB and DropB are affected.
+    setenv("NIXL_LIBFABRIC_TEST_DELAY_EFA_REMOVE_MS", "2000", 1);
+    setenv("NIXL_LIBFABRIC_TEST_DELAY_AGENT", "SlowB", 1);
+    setenv("NIXL_LIBFABRIC_TEST_DROP_CLOSE_AGENT", "DropB", 1);
 
     int cycles = argc > 1 ? atoi(argv[1]) : 20;
     testCycles(cycles);
     testCrossing();
     testSlowPeer();
-    testSupersede();
+    testDroppedDisconnect();
     testDisabled();
     cout << "libfabric_close_test OK" << endl;
     return 0;

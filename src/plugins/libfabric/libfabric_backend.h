@@ -231,8 +231,19 @@ private:
      */
     bool av_cleanup_enabled_ = false; // disconnect releases AV entries on both sides
     std::chrono::milliseconds close_timeout_{NIXL_LIBFABRIC_DEFAULT_CLOSE_TIMEOUT_MS};
-    std::chrono::milliseconds test_delay_remove_{0}; // test hook, see initCloseExchange()
-    bool test_drop_close_ = false; // test hook: ignore incoming CLOSE, see initCloseExchange()
+    // Test hooks (see initCloseExchange): lags injected into the close exchange to widen its
+    // windows. Each is a fixed delay, or uniform in [0, ms] with test_delay_random.
+    struct TestDelays {
+        std::chrono::milliseconds efa_remove{0}; // before removing the efa entries
+        std::chrono::milliseconds efa_remove_per_rail{0}; // between rails while removing them
+        std::chrono::milliseconds ctrl_remove{0}; // before removing the efa-direct entry
+        std::chrono::milliseconds close_msg{0}; // before acting on a received close message
+        bool random = false;
+    } test_delays_;
+    bool test_drop_close_ = false; // test hook: ignore incoming DISCONNECT
+    // Test hook (negative control): T sends DISCONNECT_ACK before removing its efa entries,
+    // which the protocol forbids; a fast reconnect then reaches T's old entries.
+    bool test_unsafe_ack_first_ = false;
     std::atomic<uint32_t> next_gen_{0}; // see nextGen()
     mutable std::mutex close_mutex_;
     std::condition_variable close_cv_;
@@ -322,7 +333,7 @@ private:
         const std::vector<std::array<char, 56>> &data_rail_endpoints,
         const std::optional<std::array<char, LF_EP_NAME_MAX_LEN>> &ctrl_endpoint = std::nullopt);
 
-    // Where control messages to conn go: the control rail if both sides have one, else rail 0.
+    // Where handshake, notification and XFER_ERROR messages to conn go: rail 0.
     struct ControlPath {
         nixlLibfabricRail *rail;
         fi_addr_t dest;
@@ -426,7 +437,8 @@ private:
     void
     startCloseLocked(const std::shared_ptr<nixlLibfabricConnection> &conn,
                      nixlLibfabricConnection::CloseRole role);
-    // Progress thread: CLOSE / CLOSE_ACK received; hands off to the CM thread.
+    // Progress thread: DISCONNECT / DISCONNECT_ACK / DISCONNECT_DONE received; hands off to the
+    // CM thread.
     void
     handleCloseMessage(uint64_t msg_type, const std::string &payload);
     void
@@ -439,9 +451,16 @@ private:
     void
     driveClose(const std::shared_ptr<nixlLibfabricConnection> &conn);
     nixl_status_t
-    sendCloseMessage(const std::shared_ptr<nixlLibfabricConnection> &conn, bool ack);
+    sendCloseMessage(const std::shared_ptr<nixlLibfabricConnection> &conn, uint64_t msg_type);
+    // fi_av_remove of every efa (data rail) entry for the peer.
     void
-    removeClosed(const std::shared_ptr<nixlLibfabricConnection> &conn);
+    removeEfaEntries(const std::shared_ptr<nixlLibfabricConnection> &conn);
+    // fi_av_remove of the peer's efa-direct entry, then the close is over.
+    void
+    finishClose(const std::shared_ptr<nixlLibfabricConnection> &conn);
+    // Sleeps for a test delay (see TestDelays).
+    void
+    testDelay(std::chrono::milliseconds ms) const;
     // Reconnect side: wait for our own close of agent_name to finish.
     nixl_status_t
     awaitLocalClose(const std::string &agent_name);

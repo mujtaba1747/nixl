@@ -67,7 +67,10 @@ struct nixlLibfabricConnection : public nixlBackendConnMD {
      * Close exchange state (libfabric_close.cpp). Written under the engine's close_mutex_
      * unless noted.
      */
-    enum class CloseState { OPEN, DRAINING, AWAIT_ACK, ACKING, REMOVED };
+    // CLOSER (I) and RESPONDER (T) in libfabric_close.cpp:
+    //   I: DRAINING -> AWAIT_ACK -> (remove efa) -> AWAIT_DONE_SENT -> (remove efa-direct) REMOVED
+    //   T: DRAINING -> (remove efa) -> AWAIT_DONE -> (remove efa-direct) REMOVED
+    enum class CloseState { OPEN, DRAINING, AWAIT_ACK, AWAIT_DONE_SENT, AWAIT_DONE, REMOVED };
     enum class CloseRole { NONE, CLOSER, RESPONDER };
 
     // Generation of this connection, sent in our handshake and close messages; 0 if we do not
@@ -100,14 +103,17 @@ struct nixlLibfabricConnection : public nixlBackendConnMD {
 
     CloseState close_state_ = CloseState::OPEN;
     CloseRole close_role_ = CloseRole::NONE;
-    bool expect_ack_ = false; // we sent CLOSE, so the peer's CLOSE_ACK is the last message
-    bool ack_received_ = false;
-    bool ack_sent_done_ = false; // our CLOSE_ACK send has completed (or failed)
-    bool remove_now_ = false; // a send failed or the peer is gone: remove without waiting
+    bool ack_received_ = false; // I: DISCONNECT_ACK arrived (T removed its efa entries)
+    bool done_received_ = false; // T: DISCONNECT_DONE arrived (I removed its efa entries)
+    bool done_sent_ = false; // I: our DISCONNECT_DONE send completed (or failed)
+    bool efa_removed_ = false; // our efa entries for the peer are gone
+    bool remove_now_ = false; // the peer is gone: remove everything without waiting
     bool peer_gone_ = false; // a control send to the peer found its endpoint gone
-    // The peer reconnected with a new gen: it has removed its old entries for us. Ours are
-    // removed without a CLOSE_ACK (the peer expects none), then its handshake is answered.
+    // The peer came back as a new process: its old endpoints are gone, so ours for them are
+    // removed without an exchange, then its handshake is answered.
     bool superseded_ = false;
+    // Resends of DISCONNECT (I) or DISCONNECT_ACK (T) while the peer has not answered
+    unsigned retries_ = 0;
     std::chrono::steady_clock::time_point close_deadline_{};
 };
 
