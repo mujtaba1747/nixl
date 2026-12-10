@@ -542,22 +542,22 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
     try {
         NIXL_INFO << "Rail Manager created with " << rail_manager_.getNumRails() << " rails";
 
-        // Set up notification + handshake callbacks on rail 0
-        const size_t notification_rail_id = 0;
-        NIXL_DEBUG << "Set notification + handshake processors for rail 0";
-        rail_manager_.getRail(notification_rail_id)
-            .setNotificationCallback(
+        // Notification + handshake callbacks on every rail that receives control messages:
+        // the efa-direct control rail, and rail 0 for peers without one
+        NIXL_DEBUG << "Set notification + handshake processors on the control rails";
+        for (nixlLibfabricRail *ctrl : rail_manager_.controlReceiveRails()) {
+            ctrl->setNotificationCallback(
                 [this](const std::string &serialized_notif, uint32_t sender_peer_idx) {
                     processNotification(serialized_notif, sender_peer_idx);
                 });
-        rail_manager_.getRail(0).setHandshakeCallback(
-            [this](const std::string &payload) { handleHandshake(payload); });
-        rail_manager_.getRail(notification_rail_id)
-            .setXferErrorCallback([this](uint16_t notif_xfer_id,
-                                         uint32_t sender_peer_idx,
-                                         uint32_t final_completions) {
+            ctrl->setHandshakeCallback(
+                [this](const std::string &payload) { handleHandshake(payload); });
+            ctrl->setXferErrorCallback([this](uint16_t notif_xfer_id,
+                                              uint32_t sender_peer_idx,
+                                              uint32_t final_completions) {
                 handleXferError(notif_xfer_id, sender_peer_idx, final_completions);
             });
+        }
 
         // Set up XFER_ID tracking callbacks for all rails
         NIXL_DEBUG << "Setting up XFER_ID tracking callbacks for " << rail_manager_.getNumRails()
@@ -583,8 +583,16 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
                         rail_manager_.getRail(rail_id).ep_name,
                         sizeof(rail_manager_.getRail(rail_id).ep_name));
         }
+        std::optional<std::array<char, LF_EP_NAME_MAX_LEN>> ctrl_endpoint;
+        if (rail_manager_.hasControlRail()) {
+            ctrl_endpoint.emplace();
+            std::memcpy(ctrl_endpoint->data(),
+                        rail_manager_.getControlRail().ep_name,
+                        sizeof(rail_manager_.getControlRail().ep_name));
+        }
         // Create self-connection using common method
-        nixl_status_t conn_status = createAgentConnection(localAgent, data_endpoints);
+        nixl_status_t conn_status =
+            createAgentConnection(localAgent, data_endpoints, ctrl_endpoint);
         if (conn_status != NIXL_SUCCESS) {
             throw std::runtime_error(
                 "createAgentConnection failed for self-connection with status: " +
@@ -601,6 +609,9 @@ nixlLibfabricEngine::nixlLibfabricEngine(const nixlBackendInitParams *init_param
             LibfabricUtils::getCustomIntParam(
                 getCustomParams(), "post_queue_size", post_queue_size);
 
+            if (rail_manager_.hasControlRail()) {
+                rail_manager_.getControlRail().setProgressThreadEnabled(true);
+            }
             for (size_t i = 0; i < rail_manager_.getNumRails(); ++i) {
                 rail_manager_.getRail(i).setProgressThreadEnabled(true);
                 if (!rail_manager_.getRail(i).initPostQueue(post_queue_size)) {
@@ -685,9 +696,6 @@ nixlLibfabricEngine::~nixlLibfabricEngine() {
         NIXL_DEBUG << "Progress thread was not running";
     }
     NIXL_DEBUG << "All threads stopped, now cleaning up resources";
-    if (rail_manager_.getNumRails() > 0) {
-        mailbox_.release(&rail_manager_.getRail(0)); // before the rails go
-    }
     cleanup();
 }
 
@@ -747,16 +755,17 @@ nixlLibfabricEngine::loadRemoteConnInfoImpl(const std::string &remote_agent,
     // Use Rail Manager's connection SerDes method with "dest" prefix
     // (remote is sending us their endpoints as "dest")
     std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> data_endpoints;
-    nixl_status_t status =
-        rail_manager_.deserializeConnectionInfo("dest", remote_conn_info, data_endpoints);
+    std::optional<std::array<char, LF_EP_NAME_MAX_LEN>> ctrl_endpoint;
+    nixl_status_t status = rail_manager_.deserializeConnectionInfo(
+        "dest", remote_conn_info, data_endpoints, ctrl_endpoint);
     if (status != NIXL_SUCCESS) {
         NIXL_ERROR << "Rail Manager deserializeConnectionInfo failed with status: " << status;
         return status;
     }
 
-    // Re-adding a peer we closed: our own close must be finished, and the peer must have removed
-    // its old entries for us before our fresh handshake reaches it (libfabric_close.cpp). The
-    // handshake path needs neither: a peer sends a fresh handshake only after its own probe.
+    // Re-adding a peer we closed: our own removal must be finished first (libfabric_close.cpp).
+    // The peer answers our handshake only once its own removal is done. The handshake path
+    // needs neither: handleHandshake() defers a handshake that arrives while we remove.
     if (!from_handshake && remote_agent != localAgent && av_cleanup_enabled_) {
         {
             std::lock_guard<std::mutex> lock(connection_state_mutex_);
@@ -769,20 +778,6 @@ nixlLibfabricEngine::loadRemoteConnInfoImpl(const std::string &remote_agent,
         status = awaitLocalClose(remote_agent);
         if (status != NIXL_SUCCESS) {
             return status;
-        }
-        std::optional<nixlLibfabricConnection::PeerMailbox> tomb;
-        {
-            std::lock_guard<std::mutex> lock(close_mutex_);
-            auto it = tombstones_.find(remote_agent);
-            if (it != tombstones_.end()) {
-                tomb = it->second;
-            }
-        }
-        if (tomb && !data_endpoints.empty() && !test_skip_probe_) {
-            status = probePeerRemoved(remote_agent, data_endpoints[0], *tomb);
-            if (status != NIXL_SUCCESS) {
-                return status;
-            }
         }
     }
 
@@ -797,7 +792,8 @@ nixlLibfabricEngine::loadRemoteConnInfoImpl(const std::string &remote_agent,
             return NIXL_SUCCESS;
         }
 
-        nixl_status_t conn_status = createAgentConnection(remote_agent, data_endpoints);
+        nixl_status_t conn_status =
+            createAgentConnection(remote_agent, data_endpoints, ctrl_endpoint);
         if (conn_status != NIXL_SUCCESS) {
             NIXL_ERROR << "createAgentConnection failed with status: " << conn_status;
             return conn_status;
@@ -809,7 +805,7 @@ nixlLibfabricEngine::loadRemoteConnInfoImpl(const std::string &remote_agent,
     }
 
     if (conn_for_handshake) {
-        nixl_status_t hs = sendHandshakeTo(*conn_for_handshake);
+        nixl_status_t hs = sendHandshakeTo(conn_for_handshake);
         if (hs != NIXL_SUCCESS) {
             NIXL_ERROR << "Handshake send to '" << remote_agent << "' failed with status " << hs
                        << "; their first transfers to us will land in the pre-handshake bucket";
@@ -870,11 +866,11 @@ nixlLibfabricEngine::disconnect(const std::string &remote_agent) {
     connections_.erase(it);
 
     // Exchange unless the peer told us it cannot release its side. If its handshake has not
-    // arrived yet, CLOSE_ACK carries its mailbox; with no answer we keep our entries.
+    // arrived yet, CLOSE_ACK carries its gen; with no answer we keep our entries.
     bool exchange = false;
-    if (av_cleanup_enabled_ && remote_agent != localAgent) {
+    if (av_cleanup_enabled_ && remote_agent != localAgent && conn->my_gen_ != 0) {
         std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
-        exchange = !conn->peer_mbx_.known || conn->peer_mbx_.valid;
+        exchange = !conn->peer_gen_.known || conn->peer_gen_.valid;
     }
     if (exchange) {
         // Both sides release their AV entries; returns without waiting (libfabric_close.cpp)
@@ -887,7 +883,8 @@ nixlLibfabricEngine::disconnect(const std::string &remote_agent) {
 nixl_status_t
 nixlLibfabricEngine::createAgentConnection(
     const std::string &agent_name,
-    const std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> &data_rail_endpoints) {
+    const std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> &data_rail_endpoints,
+    const std::optional<std::array<char, LF_EP_NAME_MAX_LEN>> &ctrl_endpoint) {
 
     NIXL_DEBUG << "Creating connection for agent: " << agent_name;
 
@@ -920,10 +917,11 @@ nixlLibfabricEngine::createAgentConnection(
 
     conn->rail_remote_addr_list_.reserve(rail_manager_.getNumRails());
 
+    // Control messages to this peer use the control rail only if it has one too
+    const bool use_ctrl = ctrl_endpoint.has_value() && rail_manager_.hasControlRail();
     // A nonzero gen tells the peer we release our entries on disconnect (libfabric_close.cpp)
-    const bool use_mailbox = av_cleanup_enabled_ && agent_name != localAgent;
-    if (use_mailbox) {
-        conn->my_gen_ = mailbox_.nextGen();
+    if (av_cleanup_enabled_ && agent_name != localAgent && use_ctrl) {
+        conn->my_gen_ = nextGen();
     }
 
     // Process all rails in one operation
@@ -934,6 +932,14 @@ nixlLibfabricEngine::createAgentConnection(
                                          static_cast<uint32_t>(conn->agent_index_),
                                          conn->rail_remote_addr_list_,
                                          conn->src_ep_names_);
+    if (data_status == NIXL_SUCCESS && use_ctrl) {
+        data_status = rail_manager_.insertControlAddress(
+            *ctrl_endpoint, static_cast<uint32_t>(conn->agent_index_), conn->ctrl_addr_);
+        if (data_status != NIXL_SUCCESS) {
+            NIXL_ERROR << "Inserting the control endpoint of " << agent_name << " failed";
+            conn->ctrl_addr_ = FI_ADDR_UNSPEC;
+        }
+    }
     if (data_status != NIXL_SUCCESS) {
         NIXL_ERROR << "insertAllAddresses failed for rails with status: " << data_status;
         if (av_cleanup_enabled_) {
@@ -943,10 +949,9 @@ nixlLibfabricEngine::createAgentConnection(
         return data_status;
     }
 
-    if (use_mailbox) {
+    if (av_cleanup_enabled_) {
         std::lock_guard<std::mutex> clk(close_mutex_);
-        // A new connection supersedes what we remembered about the old one.
-        tombstones_.erase(agent_name);
+        // A new connection supersedes the peer's close of the old one.
         closed_by_peer_.erase(agent_name);
     }
 
@@ -961,14 +966,14 @@ nixlLibfabricEngine::createAgentConnection(
     if (agent_name != localAgent) {
         bool buffered = false;
         std::optional<uint16_t> rejected_ver;
-        std::optional<nixlLibfabricConnection::PeerMailbox> peer_mbx;
+        std::optional<nixlLibfabricConnection::PeerGen> peer_gen;
         {
             std::lock_guard<std::mutex> plk(pending_handshake_mutex_);
             buffered = (pending_inbound_handshakes_.erase(agent_name) > 0);
-            auto mbx = pending_peer_mbx_.find(agent_name);
-            if (mbx != pending_peer_mbx_.end()) {
-                peer_mbx = mbx->second;
-                pending_peer_mbx_.erase(mbx);
+            auto pg = pending_peer_gen_.find(agent_name);
+            if (pg != pending_peer_gen_.end()) {
+                peer_gen = pg->second;
+                pending_peer_gen_.erase(pg);
             }
             auto rejected = pending_rejected_handshakes_.find(agent_name);
             if (rejected != pending_rejected_handshakes_.end()) {
@@ -976,9 +981,9 @@ nixlLibfabricEngine::createAgentConnection(
                 pending_rejected_handshakes_.erase(rejected);
             }
         }
-        if (peer_mbx) {
+        if (peer_gen) {
             std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
-            conn->peer_mbx_ = *peer_mbx;
+            conn->peer_gen_ = *peer_gen;
         }
         if (rejected_ver) {
             std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
@@ -999,6 +1004,18 @@ nixlLibfabricEngine::createAgentConnection(
               << rail_manager_.getNumRails() << " rails";
 
     return NIXL_SUCCESS;
+}
+
+std::optional<nixlLibfabricEngine::ControlPath>
+nixlLibfabricEngine::controlPath(const nixlLibfabricConnection &conn) const {
+    if (conn.ctrl_addr_ != FI_ADDR_UNSPEC && rail_manager_.hasControlRail()) {
+        return ControlPath{&rail_manager_.getControlRail(), conn.ctrl_addr_};
+    }
+    auto it = conn.rail_remote_addr_list_.find(0);
+    if (it == conn.rail_remote_addr_list_.end() || it->second.empty()) {
+        return std::nullopt;
+    }
+    return ControlPath{&rail_manager_.getRail(0), it->second[0]};
 }
 
 nixl_status_t
@@ -1032,7 +1049,8 @@ nixlLibfabricEngine::establishConnection(const std::string &remote_agent) const 
 
         auto handshake_done = [&] {
             return conn->handshake_received_.load(std::memory_order_acquire) ||
-                conn->handshake_rejected_.load(std::memory_order_acquire);
+                conn->handshake_rejected_.load(std::memory_order_acquire) ||
+                conn->handshake_unreachable_.load(std::memory_order_acquire);
         };
         if (progress_thread_enabled_) {
             std::unique_lock<std::mutex> lk(conn->handshake_mutex_);
@@ -1062,6 +1080,13 @@ nixlLibfabricEngine::establishConnection(const std::string &remote_agent) const 
                        << "; connection cannot be established. Upgrade both ends of the cluster "
                           "to the same NIXL version.";
             return NIXL_ERR_MISMATCH;
+        }
+        if (!conn->handshake_received_.load(std::memory_order_acquire) &&
+            conn->handshake_unreachable_.load(std::memory_order_acquire)) {
+            NIXL_ERROR << "Peer '" << remote_agent
+                       << "' is unreachable: our handshake to its endpoint failed. Its process "
+                          "may have exited; reload its metadata once it is back.";
+            return NIXL_ERR_REMOTE_DISCONNECT;
         }
         if (!conn->handshake_received_.load(std::memory_order_acquire)) {
             NIXL_ERROR << "Handshake from peer '" << remote_agent << "' not received after "
@@ -1643,10 +1668,12 @@ nixlLibfabricEngine::postXfer(const nixl_xfer_op_t &operation,
         return NIXL_ERR_REMOTE_DISCONNECT;
     }
     backend_handle->conn_ = conn;
+
     // Counts requests that did post, on every exit path, then drops the token.
     struct PostGuard {
         nixlLibfabricConnection &conn;
         size_t posted = 0;
+
         ~PostGuard() {
             conn.inflight_.fetch_add(static_cast<int64_t>(posted), std::memory_order_seq_cst);
             endPost(conn);
@@ -1989,8 +2016,10 @@ nixlLibfabricEngine::notifSendPriv(const std::string &remote_agent,
         NIXL_ERROR << "Connection to " << remote_agent << " is closing; dropping notification";
         return NIXL_ERR_REMOTE_DISCONNECT;
     }
+
     struct PostGuard {
         nixlLibfabricConnection &conn;
+
         ~PostGuard() {
             endPost(conn);
         }
@@ -2013,11 +2042,15 @@ nixlLibfabricEngine::notifSendPriv(const std::string &remote_agent,
                 total_message_length, expected_completions, metadata.agent_name_length);
         }
 
-        // Allocate control request for this notification fragment from rail 0
-        size_t rail_id = 0;
+        // Allocate control request for this notification fragment from the control path
+        const auto path = controlPath(*connection);
+        if (!path) {
+            NIXL_ERROR << "No control path to " << remote_agent;
+            return NIXL_ERR_BACKEND;
+        }
         size_t max_size = BinaryNotification::MAX_FRAGMENT_SIZE;
         nixlLibfabricReq *control_request =
-            rail_manager_.getRail(rail_id).allocateControlRequest(max_size, notif_xfer_id);
+            path->rail->allocateControlRequest(max_size, notif_xfer_id);
 
         if (!control_request) {
             NIXL_ERROR << "Failed to allocate control request for notification fragment " << seq_id;
@@ -2037,23 +2070,23 @@ nixlLibfabricEngine::notifSendPriv(const std::string &remote_agent,
         nixl_status_t status = rail_manager_.postControlMessage(
             nixlLibfabricRailManager::ControlMessageType::NOTIFICATION,
             control_request,
-            connection->rail_remote_addr_list_[rail_id][0],
+            path->dest,
             [connection](nixl_status_t) {
                 connection->inflight_.fetch_sub(1, std::memory_order_seq_cst);
             });
 
         if (status != NIXL_SUCCESS) {
             connection->inflight_.fetch_sub(1, std::memory_order_seq_cst);
-            NIXL_ERROR << "postControlMessage failed on rail " << rail_id << " for fragment "
-                       << seq_id;
+            NIXL_ERROR << "postControlMessage failed on rail " << path->rail->rail_id
+                       << " for fragment " << seq_id;
             return NIXL_ERR_BACKEND;
         }
 
-        // Progress rail 0 to ensure the message is sent
+        // Progress the control rail to ensure the message is sent
         if (!progress_thread_enabled_) {
-            status = rail_manager_.getRail(rail_id).progressCompletionQueue();
+            status = path->rail->progressCompletionQueue();
             if (status != NIXL_SUCCESS && status != NIXL_IN_PROG) {
-                NIXL_ERROR << "Failed to progress rail 0 in notifSendPriv";
+                NIXL_ERROR << "Failed to progress the control rail in notifSendPriv";
                 return status;
             }
         }
@@ -2084,16 +2117,22 @@ nixlLibfabricEngine::notifXferErrorPriv(const std::string &remote_agent,
                    << "message for XFER_ID=" << notif_xfer_id;
         return NIXL_ERR_REMOTE_DISCONNECT;
     }
+
     struct PostGuard {
         nixlLibfabricConnection &conn;
+
         ~PostGuard() {
             endPost(conn);
         }
     } guard{*connection};
 
-    const size_t rail_id = 0; // Control messages always travel on rail 0
-    nixlLibfabricReq *control_request = rail_manager_.getRail(rail_id).allocateControlRequest(
-        sizeof(XferErrorPayload), notif_xfer_id);
+    const auto path = controlPath(*connection);
+    if (!path) {
+        NIXL_ERROR << "No control path to " << remote_agent;
+        return NIXL_ERR_BACKEND;
+    }
+    nixlLibfabricReq *control_request =
+        path->rail->allocateControlRequest(sizeof(XferErrorPayload), notif_xfer_id);
     if (!control_request) {
         NIXL_ERROR << "Failed to allocate control request for transfer error, XFER_ID="
                    << notif_xfer_id;
@@ -2126,7 +2165,7 @@ nixlLibfabricEngine::notifXferErrorPriv(const std::string &remote_agent,
     nixl_status_t status =
         rail_manager_.postControlMessage(nixlLibfabricRailManager::ControlMessageType::XFER_ERROR,
                                          control_request,
-                                         connection->rail_remote_addr_list_[rail_id][0],
+                                         path->dest,
                                          std::move(send_completion));
     if (status != NIXL_SUCCESS) {
         connection->inflight_.fetch_sub(1, std::memory_order_seq_cst);
@@ -2136,9 +2175,9 @@ nixlLibfabricEngine::notifXferErrorPriv(const std::string &remote_agent,
 
     // Without a progress thread, progress rail to ensure the message is sent
     if (!progress_thread_enabled_) {
-        status = rail_manager_.getRail(rail_id).progressCompletionQueue();
+        status = path->rail->progressCompletionQueue();
         if (status != NIXL_SUCCESS && status != NIXL_IN_PROG) {
-            NIXL_ERROR << "Failed to progress rail 0 in notifXferErrorPriv";
+            NIXL_ERROR << "Failed to progress the control rail in notifXferErrorPriv";
             return status;
         }
     }

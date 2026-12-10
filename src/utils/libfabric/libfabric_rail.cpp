@@ -419,18 +419,43 @@ DataRequestPool::allocate(nixlLibfabricReq::OpType op_type, uint32_t req_id) {
     return req;
 }
 
+namespace {
+
+// EFA provider error codes (prov/efa/src/efa_errno.h) that mean the remote endpoint is gone or
+// cannot be reached
+bool
+isPeerGoneError(int prov_errno) {
+    switch (prov_errno) {
+    case 8: // REMOTE_ERROR_ABORT: connection reset by the remote peer
+    case 9: // REMOTE_ERROR_BAD_DEST_QPN: the remote QP does not exist
+    case 13: // LOCAL_ERROR_UNRESP_REMOTE: remote no longer responds
+    case 14: // REMOTE_ERROR_UNKNOWN_PEER: remote has no address handle for us
+    case 15: // LOCAL_ERROR_UNREACH_REMOTE: remote never responded
+    case 4113: // PEER_HANDSHAKE: could not post a handshake to the peer
+    case 4124: // ESTABLISHED_RECV_UNRESP
+    case 4126: // UNESTABLISHED_RECV_UNRESP
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
 // Rail Class Implementation
 
 nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
                                      const std::string &provider,
                                      uint16_t id,
-                                     enum fi_hmem_iface runtime)
+                                     enum fi_hmem_iface runtime,
+                                     bool control_only)
     : rail_id(id),
       device_name(device),
       provider_name(provider),
       control_request_pool_(NIXL_LIBFABRIC_CONTROL_REQUESTS_PER_RAIL, id),
       data_request_pool_(NIXL_LIBFABRIC_DATA_REQUESTS_PER_RAIL, id),
       provider_supports_hmem_(false),
+      control_only_(control_only),
       runtime_(runtime) {
     // Initialize all pointers to nullptr
     info = nullptr;
@@ -474,6 +499,16 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
     }
     hints->domain_attr->name = strdup(device_name.c_str());
     hints->domain_attr->threading = FI_THREAD_COMPLETION;
+    if (control_only_) {
+        // efa-direct: two-sided messages between registered host buffers, nothing else.
+        hints->caps = FI_MSG | FI_SOURCE | FI_LOCAL_COMM | FI_REMOTE_COMM;
+        hints->mode = FI_CONTEXT | FI_CONTEXT2;
+        hints->fabric_attr->prov_name = strdup("efa");
+        hints->fabric_attr->name = strdup("efa-direct");
+        hints->domain_attr->mr_mode =
+            FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY;
+        hints->domain_attr->mr_key_size = 0;
+    }
 
     // The EFA provider accepts FI_MR_DMABUF from libfabric API 1.20 on, so request 1.20
     // where the library provides it and 1.18 elsewhere. The fabric carries the requested
@@ -493,8 +528,24 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
         // Get fabric info for this specific device - first try with FI_HMEM
         int ret = fi_getinfo(requested_api_version, NULL, NULL, 0, hints, &info);
 
-        // If no provider found with FI_HMEM, retry without it
-        if (ret || !info) {
+        if (control_only_) {
+            if (ret || !info) {
+                NIXL_INFO << "No efa-direct endpoint on " << device_name << ": "
+                          << fi_strerror(-ret);
+                throw std::runtime_error("efa-direct not available on " + device_name);
+            }
+            // A control message is one NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE buffer, and
+            // efa-direct sends at most one MTU.
+            if (info->ep_attr->max_msg_size < NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE ||
+                info->rx_attr->size < NIXL_LIBFABRIC_RECV_POOL_SIZE) {
+                NIXL_WARN << "efa-direct on " << device_name
+                          << " is too small for NIXL control messages (max_msg_size="
+                          << info->ep_attr->max_msg_size << ", rx_size=" << info->rx_attr->size
+                          << ")";
+                throw std::runtime_error("efa-direct too small on " + device_name);
+            }
+        } else if (ret || !info) {
+            // If no provider found with FI_HMEM, retry without it
             NIXL_INFO << "No provider found with FI_HMEM capability for rail " << rail_id
                       << ", retrying without FI_HMEM";
 
@@ -600,7 +651,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
         // Without an EQ the EFA provider abort()s the process on any error in its internal
         // operations, including a handshake to a peer that has exited. With one, it reports
         // them here (see pollEventQueue()).
-        if (provider_name == "efa") {
+        if (provider_name == "efa" && !control_only_) {
             struct fi_eq_attr eq_attr = {};
             eq_attr.wait_obj = FI_WAIT_NONE;
             ret = fi_eq_open(fabric, &eq_attr, &eq, NULL);
@@ -621,7 +672,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
 
         // On runtimes the shm provider cannot serve, disable it so that intra-node
         // transfers stay on the EFA path.
-        if (!shmProviderSupportsRuntime(runtime_)) {
+        if (!control_only_ && !shmProviderSupportsRuntime(runtime_)) {
             const bool shared_memory_permitted = false;
             ret = fi_setopt(&endpoint->fid,
                             FI_OPT_ENDPOINT,
@@ -639,7 +690,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
                       << " (runtime has no shm support)";
         }
 
-        if (provider_name == "efa") {
+        if (provider_name == "efa" && !control_only_) {
             // Disable unsolicited write recv for EFA RDM to reduce CQ overflow likelihood
             const bool use_unsolicited_write_recv = false; // Set to false to disable the feature
             ret = fi_setopt(&endpoint->fid,
@@ -872,9 +923,6 @@ nixlLibfabricRail::progressCompletionQueue() {
 
         // Non-blocking read (used by progress thread or fallback)
         ret = fi_cq_readfrom(cq, completions, NIXL_LIBFABRIC_CQ_BATCH_SIZE, src_addrs);
-        if (ret > 0 && rx_watch_count_.load(std::memory_order_acquire) > 0) {
-            noteWatchedReceives(src_addrs, ret);
-        }
 
         if (ret < 0 && ret != -FI_EAGAIN) {
             // Handle error - but be careful about fi_cq_readerr
@@ -886,8 +934,9 @@ nixlLibfabricRail::progressCompletionQueue() {
 
     // Provider errors land in the EQ during the CQ read above. Look when idle, and now and then
     // when busy, so a burst of completions cannot hold one off for long.
-    if (eq && (ret == -FI_EAGAIN || (eq_poll_tick_.fetch_add(1, std::memory_order_relaxed) &
-                                     kEqPollEvery) == 0)) {
+    if (eq &&
+        (ret == -FI_EAGAIN ||
+         (eq_poll_tick_.fetch_add(1, std::memory_order_relaxed) & kEqPollEvery) == 0)) {
         pollEventQueue();
     }
 
@@ -905,7 +954,12 @@ nixlLibfabricRail::progressCompletionQueue() {
                 nixlLibfabricReq *req = findRequestFromContext(err_entry.op_context);
                 if (req && req->in_use) {
                     if (req->completion_callback) {
-                        req->completion_callback(NIXL_ERR_BACKEND);
+                        // A control send whose peer is gone: the close exchange and the
+                        // handshake wait act on this (efa-direct reports the device status).
+                        const bool peer_gone = req->operation_type == nixlLibfabricReq::SEND &&
+                            isPeerGoneError(err_entry.prov_errno);
+                        req->completion_callback(peer_gone ? NIXL_ERR_REMOTE_DISCONNECT :
+                                                             NIXL_ERR_BACKEND);
                     }
                     releaseRequest(req);
                 }
@@ -1947,8 +2001,7 @@ nixlLibfabricRail::deregisterMemory(struct fid_mr *mr) const {
 nixl_status_t
 nixlLibfabricRail::insertAddress(const void *addr,
                                  uint32_t agent_idx,
-                                 fi_addr_t *fi_addr_out,
-                                 bool map_source) const {
+                                 fi_addr_t *fi_addr_out) const {
     if (!addr || !fi_addr_out) {
         NIXL_ERROR << "Invalid parameters on rail " << rail_id;
         return NIXL_ERR_INVALID_PARAM;
@@ -1968,38 +2021,11 @@ nixlLibfabricRail::insertAddress(const void *addr,
         return NIXL_ERR_BACKEND;
     }
 
-    // Kept together with the insert so the table cannot drift from the AV. A caller that inserts
-    // ahead of creating the connection (the close probe) skips it: the same address may already
-    // be mapped by a concurrent insert, and the connection maps it once it exists.
-    if (map_source) {
-        mapSourceAddress(*fi_addr_out, agent_idx);
-    }
+    // Kept together with the insert so the table cannot drift from the AV.
+    mapSourceAddress(*fi_addr_out, agent_idx);
 
     return NIXL_SUCCESS;
 }
-
-namespace {
-
-// EFA provider error codes (prov/efa/src/efa_errno.h) that mean the remote endpoint is gone or
-// cannot be reached
-bool
-isPeerGoneError(int prov_errno) {
-    switch (prov_errno) {
-    case 8: // REMOTE_ERROR_ABORT: connection reset by the remote peer
-    case 9: // REMOTE_ERROR_BAD_DEST_QPN: the remote QP does not exist
-    case 13: // LOCAL_ERROR_UNRESP_REMOTE: remote no longer responds
-    case 14: // REMOTE_ERROR_UNKNOWN_PEER: remote has no address handle for us
-    case 15: // LOCAL_ERROR_UNREACH_REMOTE: remote never responded
-    case 4113: // PEER_HANDSHAKE: could not post a handshake to the peer
-    case 4124: // ESTABLISHED_RECV_UNRESP
-    case 4126: // UNESTABLISHED_RECV_UNRESP
-        return true;
-    default:
-        return false;
-    }
-}
-
-} // namespace
 
 void
 nixlLibfabricRail::pollEventQueue() const {
@@ -2039,85 +2065,6 @@ nixlLibfabricRail::pollEventQueue() const {
     }
 }
 
-int
-nixlLibfabricRail::injectWrite(const void *buf,
-                               size_t len,
-                               fi_addr_t dest,
-                               uint64_t remote_addr,
-                               uint64_t remote_key) const {
-    const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-    return static_cast<int>(fi_inject_write(endpoint, buf, len, dest, remote_addr, remote_key));
-}
-
-void
-nixlLibfabricRail::watchReceives(fi_addr_t fi_addr) const {
-    const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-    const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
-    if (rx_watch_.emplace(fi_addr, false).second) {
-        rx_watch_count_.fetch_add(1, std::memory_order_release);
-    }
-}
-
-void
-nixlLibfabricRail::unwatchReceives(fi_addr_t fi_addr) const {
-    const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
-    if (rx_watch_.erase(fi_addr)) {
-        rx_watch_count_.fetch_sub(1, std::memory_order_release);
-    }
-}
-
-void
-nixlLibfabricRail::noteWatchedReceives(const fi_addr_t *src_addrs, int count) const {
-    const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
-    for (int i = 0; i < count; ++i) {
-        auto it = rx_watch_.find(src_addrs[i]);
-        if (it != rx_watch_.end()) {
-            it->second = true;
-        }
-    }
-}
-
-nixl_status_t
-nixlLibfabricRail::reinsertQuietAddress(const void *addr,
-                                        fi_addr_t &fi_addr,
-                                        bool &reinserted) const {
-    reinserted = false;
-    // Under ep_mutex_ no completion can be read in between: a completion from this address
-    // has either been noted already or is read after the swap, from the new entry.
-    const std::lock_guard<std::mutex> ep_lock(ep_mutex_);
-    {
-        const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
-        auto it = rx_watch_.find(fi_addr);
-        if (it != rx_watch_.end() && it->second) {
-            return NIXL_SUCCESS; // the peer has talked to this entry: keep it
-        }
-    }
-    fi_addr_t old_addr = fi_addr;
-    int ret = fi_av_remove(av, &old_addr, 1, 0);
-    if (ret != 0) {
-        NIXL_ERROR << "fi_av_remove failed on rail " << rail_id << ": " << fi_strerror(-ret);
-        return NIXL_ERR_BACKEND;
-    }
-    fi_addr_t new_addr = FI_ADDR_UNSPEC;
-    ret = fi_av_insert(av, addr, 1, &new_addr, 0, NULL);
-    {
-        const std::lock_guard<std::mutex> lk(rx_watch_mutex_);
-        if (rx_watch_.erase(old_addr)) {
-            rx_watch_count_.fetch_sub(1, std::memory_order_release);
-        }
-        if (ret == 1 && rx_watch_.emplace(new_addr, false).second) {
-            rx_watch_count_.fetch_add(1, std::memory_order_release);
-        }
-    }
-    if (ret != 1) {
-        NIXL_ERROR << "fi_av_insert failed on rail " << rail_id << ": " << fi_strerror(-ret);
-        fi_addr = FI_ADDR_UNSPEC;
-        return NIXL_ERR_BACKEND;
-    }
-    fi_addr = new_addr;
-    reinserted = true;
-    return NIXL_SUCCESS;
-}
 
 nixl_status_t
 nixlLibfabricRail::removeAddress(fi_addr_t fi_addr) const {

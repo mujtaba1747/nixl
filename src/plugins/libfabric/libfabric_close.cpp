@@ -17,49 +17,54 @@
 
 /*
  * Close exchange: release the AV entries (and with them the EFA address handles) that both
- * agents hold for each other when one side disconnects, without ever letting a reconnect hit
- * the EFA provider's "packet already processed" abort.
+ * agents hold for each other when one side disconnects, and let either side reconnect at any
+ * time without a provider abort or a hung transfer.
  *
- * Why the care: the EFA provider numbers two-sided messages per peer (msg_id). The numbering
- * lives in the AV entry and restarts at 0 when an address is inserted again. If one side
- * removes and re-inserts while the other still holds its old entry, the first two-sided
- * message (the NIXL handshake) arrives with an id below what the old entry expects, and the
- * provider aborts the receiving process. RDMA reads and writes carry no msg_id, so they are
- * safe in exactly that window; the protocol uses them to find out when the peer has removed.
+ * Two EFA provider behaviors shape it:
+ *  - On the efa fabric every two-sided message carries a per-peer msg_id kept in the AV entry,
+ *    restarting at 0 when the address is inserted again. A message from a re-inserted entry to
+ *    a peer that kept its old one aborts that peer ("packet already processed", 4104).
+ *  - RMA to a re-inserted peer waits for that peer's provider handshake, which a peer that kept
+ *    its old entry never sends again: the transfer hangs.
+ *
+ * So NIXL's control messages (handshake, notifications, CLOSE/CLOSE_ACK) travel on an
+ * efa-direct endpoint (the control rail, see nixlLibfabricRail). efa-direct has no msg_id and
+ * no provider handshake: a message always arrives, whatever either side did with its entry for
+ * the other (from an unknown sender it arrives with FI_ADDR_NOTAVAIL; HANDSHAKE and close
+ * messages name their sender in the payload). The data rails carry only RMA, so no msg_id ever
+ * advances on them. What remains is the RMA hang, which one rule prevents:
+ *
+ *   No transfer in a new connection until both sides have finished removing the old one's
+ *   entries.
  *
  *  A: disconnect(B)                                    B
  *  conn(B) closing: new posts to B refused
  *  wait until A's in-flight operations to B complete
- *  CLOSE {name, gen}  ------- rail-0 send ------->     conn(A) closing: new posts refused
+ *  CLOSE {name, gen}  ------- control send ------>     conn(A) closing: new posts refused
  *                                                      wait for B's in-flight ops (bounded)
- *                     <------ rail-0 send --------     CLOSE_ACK {name, gen}
- *                                                      ACK send completed -> fi_av_remove(A),
- *                                                      rail 0 last
- *  ACK received -> fi_av_remove(B), rail 0 last; keep a tombstone for B (its mailbox)
+ *                     <------ control send -------     CLOSE_ACK {name, gen}
+ *                                                      ACK send completed -> fi_av_remove(A)
+ *  ACK received -> fi_av_remove(B)
  *
- *  A reloads B later (loadRemoteConnInfo), with a tombstone for B: the probe.
- *  Insert B's rail-0 address afresh and fi_inject_write 8 bytes into B's mailbox. The EFA
- *  provider holds RMA to a new peer until that peer's provider handshake arrives, and asks for
- *  it once with a trigger packet that carries no msg_id. What B's provider does with the
- *  trigger tells us what we need:
- *    B still holds its old entry for A -> that entry already sent its handshake and never
- *                                          sends another: the write stays at -FI_EAGAIN
- *    B has removed A (or never knew A)  -> A is an unknown peer to B, which answers with a
- *                                          fresh handshake: the write goes through
- *  While it stays at -FI_EAGAIN, A replaces its probe entry with a fresh one now and then, so
- *  a new trigger goes out once B has removed. Success -> insert the other rails and send the
- *  NIXL handshake. Removing rail 0 last makes a fresh answer there mean every rail is clear.
+ *  Reconnect (either side), enforcing the rule:
+ *   - Our own reload of a peer we are still removing waits for that removal (awaitLocalClose),
+ *     so the new connection's inserts cannot land on entries about to be removed.
+ *   - A HANDSHAKE that arrives while we are removing that peer is answered only once we are
+ *     done (deferred_handshakes_). The peer posts nothing until our answer arrives.
+ *   - A HANDSHAKE with a new gen while we still hold the peer's old connection (it removed us
+ *     without our CLOSE_ACK: a close timeout, or we never saw its CLOSE) supersedes that
+ *     connection: we remove our old entries first, then answer.
+ *  So whenever a new connection's first transfer is posted, both sides hold fresh entries and
+ *  the provider handshake runs normally.
  *
- * Removal rule: a side calls fi_av_remove only once all of its own sends to the peer have
- * completed and the last message it expects from the peer has arrived (CLOSE_ACK for the closer,
- * CLOSE for the responder, the peer's CLOSE_ACK too when CLOSEs cross). So no two-sided message
- * arrives at an entry that is already gone (it would create an implicit AV entry and pin an AH).
- *
- * The probe relies on FI_OPT_EFA_HOMOGENEOUS_PEERS being off (the default; NIXL never sets
- * it): with it on, RMA would not wait for the handshake and the write would always succeed.
+ * Removal rule: a side calls fi_av_remove only once all of its own operations to the peer have
+ * completed (bounded by close_timeout_ms) and the last message it expects from the peer has
+ * arrived. A control send that fails because the peer's endpoint is gone lets us remove at
+ * once: a dead endpoint never sends again, and a restarted process has new addresses.
  */
 
 #include <algorithm>
+#include <random>
 #include <thread>
 
 #include "libfabric_backend.h"
@@ -69,18 +74,12 @@
 using Clock = std::chrono::steady_clock;
 using CloseState = nixlLibfabricConnection::CloseState;
 using CloseRole = nixlLibfabricConnection::CloseRole;
-using PeerMailbox = nixlLibfabricConnection::PeerMailbox;
+using PeerGen = nixlLibfabricConnection::PeerGen;
 
 namespace {
 
-// Peers we remember having closed; a tombstone is ~32 bytes plus the agent name
-constexpr size_t kMaxTombstones = 65536;
 // Teardown waits at most this long for the exchanges it starts
 constexpr auto kTeardownCloseWait = std::chrono::milliseconds(1000);
-// Probe: time between write attempts, and how long one probe entry waits for the peer's
-// handshake before it is replaced by a fresh one (a new trigger)
-constexpr auto kProbePoll = std::chrono::microseconds(200);
-constexpr auto kProbeRetrigger = std::chrono::milliseconds(20);
 
 const char *
 roleName(CloseRole role) {
@@ -121,12 +120,8 @@ nixlLibfabricEngine::initCloseExchange() {
         NIXL_SUCCESS) {
         close_timeout_ = std::chrono::milliseconds(value);
     }
-    if (LibfabricUtils::getCustomIntParam(getCustomParams(), "close_probe_timeout_ms", value) ==
-        NIXL_SUCCESS) {
-        close_probe_timeout_ = std::chrono::milliseconds(value);
-    }
 
-    // Test hook: delay our fi_av_remove, to open the window the reconnect probe guards.
+    // Test hook: delay our fi_av_remove, to open the window a fast reconnect must not race.
     // NIXL_LIBFABRIC_TEST_DELAY_REMOVE_AGENT limits it to one agent (tests run several per
     // process).
     if (LibfabricUtils::getCustomIntParam(nixl_b_params_t{}, "test_delay_remove_ms", value) ==
@@ -140,12 +135,14 @@ nixlLibfabricEngine::initCloseExchange() {
         }
     }
 
-    std::string skip_probe;
-    if (LibfabricUtils::getCustomStringParam(nixl_b_params_t{}, "test_skip_probe", skip_probe) ==
-            NIXL_SUCCESS &&
-        parseBool(skip_probe, false)) {
-        test_skip_probe_ = true;
-        NIXL_WARN << "Test hook: reconnect probe disabled on " << localAgent;
+    // Test hook: this agent ignores every CLOSE it receives, as if it never arrived, so its
+    // peer times out and later reconnects to a connection we still hold (supersedeLocked).
+    std::string drop_close_agent;
+    if (LibfabricUtils::getCustomStringParam(
+            nixl_b_params_t{}, "test_drop_close_agent", drop_close_agent) == NIXL_SUCCESS &&
+        drop_close_agent == localAgent) {
+        test_drop_close_ = true;
+        NIXL_WARN << "Test hook: ignoring incoming CLOSE on " << localAgent;
     }
 
     std::string enabled_str;
@@ -159,20 +156,32 @@ nixlLibfabricEngine::initCloseExchange() {
         return;
     }
 
-    auto &rail0 = rail_manager_.getRail(0);
-    mr_virt_addr_ = (rail0.getRailInfo()->domain_attr->mr_mode & FI_MR_VIRT_ADDR) != 0;
-    if (mailbox_.registerOn(rail0) != NIXL_SUCCESS) {
-        NIXL_WARN << "Could not set up the close mailbox; AV cleanup on disconnect disabled";
+    // Removing entries is only safe when control messages cannot trip the efa fabric's msg_ids
+    if (!rail_manager_.hasControlRail()) {
+        NIXL_INFO << "AV cleanup on disconnect disabled: no efa-direct control rail";
         return;
     }
 
-    rail0.setCloseCallback([this](uint64_t msg_type, const std::string &payload) {
-        handleCloseMessage(msg_type, payload);
-    });
+    rail_manager_.getControlRail().setCloseCallback(
+        [this](uint64_t msg_type, const std::string &payload) {
+            handleCloseMessage(msg_type, payload);
+        });
+
+    // Gens start at a random point, so a restarted process cannot repeat its predecessor's
+    std::random_device rd;
+    next_gen_.store(static_cast<uint32_t>(rd()), std::memory_order_relaxed);
 
     av_cleanup_enabled_ = true;
-    NIXL_INFO << "AV cleanup on disconnect enabled: close_timeout_ms=" << close_timeout_.count()
-              << ", close_probe_timeout_ms=" << close_probe_timeout_.count();
+    NIXL_INFO << "AV cleanup on disconnect enabled: close_timeout_ms=" << close_timeout_.count();
+}
+
+uint32_t
+nixlLibfabricEngine::nextGen() {
+    uint32_t gen;
+    do {
+        gen = next_gen_.fetch_add(1, std::memory_order_relaxed) + 1;
+    } while (gen == 0);
+    return gen;
 }
 
 void
@@ -193,7 +202,7 @@ nixlLibfabricEngine::finiCloseExchange() {
             bool can_close;
             {
                 std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
-                can_close = !conn->peer_mbx_.known || conn->peer_mbx_.valid;
+                can_close = conn->my_gen_ != 0 && (!conn->peer_gen_.known || conn->peer_gen_.valid);
             }
             if (!can_close) {
                 ++it;
@@ -240,7 +249,7 @@ nixlLibfabricEngine::missingConnStatus(const std::string &agent_name) const {
 }
 
 void
-nixlLibfabricEngine::applyPeerMailbox(const std::string &agent_name, const PeerMailbox &mbx) {
+nixlLibfabricEngine::applyPeerGen(const std::string &agent_name, const PeerGen &gen) {
     std::shared_ptr<nixlLibfabricConnection> conn;
     {
         std::lock_guard<std::mutex> lock(connection_state_mutex_);
@@ -251,12 +260,27 @@ nixlLibfabricEngine::applyPeerMailbox(const std::string &agent_name, const PeerM
         if (!conn) {
             // createAgentConnection drains it
             std::lock_guard<std::mutex> plk(pending_handshake_mutex_);
-            pending_peer_mbx_[agent_name] = mbx;
+            pending_peer_gen_[agent_name] = gen;
             return;
         }
     }
     std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
-    conn->peer_mbx_ = mbx;
+    conn->peer_gen_ = gen;
+}
+
+void
+nixlLibfabricEngine::supersedeLocked(const std::shared_ptr<nixlLibfabricConnection> &conn,
+                                     const std::string &raw_payload) {
+    connections_.erase(conn->remoteAgent_);
+    conn->disconnect();
+    {
+        std::lock_guard<std::mutex> lock(close_mutex_);
+        conn->superseded_ = true;
+        deferred_handshakes_[conn->remoteAgent_] = raw_payload;
+    }
+    NIXL_INFO << "Peer " << conn->remoteAgent_
+              << " reconnected with a new connection; removing our old entries for it first";
+    startCloseLocked(conn, CloseRole::RESPONDER);
 }
 
 /****************************************
@@ -299,33 +323,36 @@ nixlLibfabricEngine::handleCloseMessage(uint64_t msg_type, const std::string &pa
         return;
     }
     std::string peer_name = sd.getStr(NIXL_CLOSE_TAG_NAME);
-    PeerMailbox mbx;
-    if (peer_name.empty() || sd.getBuf(NIXL_CLOSE_TAG_GEN, &mbx.gen, sizeof(mbx.gen)) != NIXL_SUCCESS ||
-        sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_ADDR, &mbx.addr, sizeof(mbx.addr)) != NIXL_SUCCESS ||
-        sd.getBuf(NIXL_HANDSHAKE_TAG_MBX_KEY, &mbx.key, sizeof(mbx.key)) != NIXL_SUCCESS) {
+    PeerGen gen;
+    if (peer_name.empty() ||
+        sd.getBuf(NIXL_CLOSE_TAG_GEN, &gen.gen, sizeof(gen.gen)) != NIXL_SUCCESS) {
         NIXL_ERROR << "Malformed close message type " << msg_type;
         return;
     }
-    mbx.known = true;
-    mbx.valid = mbx.gen != 0;
+    gen.known = true;
+    gen.valid = gen.gen != 0;
+    if (test_drop_close_ && msg_type == NIXL_LIBFABRIC_MSG_CLOSE) {
+        NIXL_WARN << "Test hook: dropping CLOSE from " << peer_name;
+        return;
+    }
     // Runs on the progress thread (inside a completion): hand off, never post from here.
     queueCmTask(
-        [this, msg_type, peer_name, mbx]() { processCloseMessage(msg_type, peer_name, mbx); });
+        [this, msg_type, peer_name, gen]() { processCloseMessage(msg_type, peer_name, gen); });
 }
 
 void
 nixlLibfabricEngine::processCloseMessage(uint64_t msg_type,
                                          const std::string &peer_name,
-                                         const PeerMailbox &peer_mbx) {
+                                         const PeerGen &peer_gen) {
     // A close message names the peer's connection by its gen. One for an older connection to the
-    // same agent is stale; otherwise record the peer's mailbox (CLOSE_ACK may be the first time we
+    // same agent is stale; otherwise record the peer's gen (CLOSE_ACK may be the first time we
     // learn it, when we disconnected before the peer's handshake arrived).
-    auto accept = [&peer_mbx](nixlLibfabricConnection &c) {
+    auto accept = [&peer_gen](nixlLibfabricConnection &c) {
         std::lock_guard<std::mutex> hlk(c.handshake_mutex_);
-        if (c.peer_mbx_.known && c.peer_mbx_.valid && c.peer_mbx_.gen != peer_mbx.gen) {
+        if (c.peer_gen_.known && c.peer_gen_.valid && c.peer_gen_.gen != peer_gen.gen) {
             return false;
         }
-        c.peer_mbx_ = peer_mbx;
+        c.peer_gen_ = peer_gen;
         return true;
     };
 
@@ -338,7 +365,7 @@ nixlLibfabricEngine::processCloseMessage(uint64_t msg_type,
                 conn = it->second;
                 if (!accept(*conn)) {
                     NIXL_WARN << "Ignoring CLOSE from " << peer_name
-                              << " for an older connection (gen " << peer_mbx.gen << ")";
+                              << " for an older connection (gen " << peer_gen.gen << ")";
                     return;
                 }
                 connections_.erase(it);
@@ -358,6 +385,9 @@ nixlLibfabricEngine::processCloseMessage(uint64_t msg_type,
             conn = it->second;
             if (!accept(*conn)) {
                 return;
+            }
+            if (conn->superseded_) {
+                return; // the peer's new connection already told us all we need
             }
             if (conn->close_role_ == CloseRole::CLOSER) {
                 // Answer it. If our CLOSE already went out, we still wait for the peer's ACK.
@@ -432,11 +462,13 @@ nixlLibfabricEngine::driveClose(const std::shared_ptr<nixlLibfabricConnection> &
             }
             if (inflight > 0) {
                 NIXL_WARN << "Close of " << conn->remoteAgent_ << ": " << inflight
-                          << " operation(s) still outstanding after "
-                          << close_timeout_.count() << " ms; closing anyway";
+                          << " operation(s) still outstanding after " << close_timeout_.count()
+                          << " ms; closing anyway";
             }
             conn->close_deadline_ = now + close_timeout_;
-            if (conn->close_role_ == CloseRole::CLOSER) {
+            if (conn->superseded_) {
+                action = Action::REMOVE; // the peer removed us already and expects no ACK
+            } else if (conn->close_role_ == CloseRole::CLOSER) {
                 conn->expect_ack_ = true;
                 conn->close_state_ = CloseState::AWAIT_ACK;
                 action = Action::SEND_CLOSE;
@@ -460,8 +492,9 @@ nixlLibfabricEngine::driveClose(const std::shared_ptr<nixlLibfabricConnection> &
                 (conn->ack_sent_done_ && (!conn->expect_ack_ || conn->ack_received_))) {
                 action = Action::REMOVE;
             } else if (expired) {
-                NIXL_WARN << "Close exchange with " << conn->remoteAgent_ << " did not finish within "
-                          << close_timeout_.count() << " ms; removing our entries anyway";
+                NIXL_WARN << "Close exchange with " << conn->remoteAgent_
+                          << " did not finish within " << close_timeout_.count()
+                          << " ms; removing our entries anyway";
                 action = Action::REMOVE;
             }
             break;
@@ -479,8 +512,8 @@ nixlLibfabricEngine::driveClose(const std::shared_ptr<nixlLibfabricConnection> &
     case Action::SEND_ACK: {
         const bool ack = (action == Action::SEND_ACK);
         if (sendCloseMessage(conn, ack) != NIXL_SUCCESS) {
-            // Could not even post: treat the peer as gone. If it is in fact alive, our
-            // reconnect probe waits for it to remove its side.
+            // Could not even post: stop waiting. If the peer is in fact alive and still holds
+            // its entries, our next handshake supersedes them (supersedeLocked).
             {
                 std::lock_guard<std::mutex> lock(close_mutex_);
                 conn->remove_now_ = true;
@@ -500,24 +533,19 @@ nixlLibfabricEngine::driveClose(const std::shared_ptr<nixlLibfabricConnection> &
 nixl_status_t
 nixlLibfabricEngine::sendCloseMessage(const std::shared_ptr<nixlLibfabricConnection> &conn,
                                       bool ack) {
-    auto rail_it = conn->rail_remote_addr_list_.find(0);
-    if (rail_it == conn->rail_remote_addr_list_.end() || rail_it->second.empty()) {
-        return NIXL_ERR_BACKEND;
+    const auto path = controlPath(*conn);
+    if (!path || path->rail != &rail_manager_.getControlRail()) {
+        return NIXL_ERR_BACKEND; // close messages only ever travel on the control rail
     }
     nixlSerDes sd;
     sd.addStr(NIXL_CLOSE_TAG_NAME, localAgent);
-    // Our mailbox too: a peer that has not seen our handshake yet learns it here
+    // Our gen too: a peer that has not seen our handshake yet learns it here
     const uint32_t gen = conn->my_gen_;
-    const uint64_t mbx_addr = mailbox_.baseAddr();
-    const uint64_t mbx_key = mailbox_.key();
     sd.addBuf(NIXL_CLOSE_TAG_GEN, &gen, sizeof(gen));
-    sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_ADDR, &mbx_addr, sizeof(mbx_addr));
-    sd.addBuf(NIXL_HANDSHAKE_TAG_MBX_KEY, &mbx_key, sizeof(mbx_key));
     const std::string payload = sd.exportStr();
 
-    auto &rail0 = rail_manager_.getRail(0);
     nixlLibfabricReq *req =
-        rail0.allocateControlRequest(payload.size(), LibfabricUtils::getNextXferId());
+        path->rail->allocateControlRequest(payload.size(), LibfabricUtils::getNextXferId());
     if (!req) {
         return NIXL_ERR_BACKEND;
     }
@@ -540,6 +568,7 @@ nixlLibfabricEngine::sendCloseMessage(const std::shared_ptr<nixlLibfabricConnect
                     NIXL_INFO << (ack ? "CLOSE_ACK" : "CLOSE") << " to " << c->remoteAgent_
                               << " failed (status " << status << "); the peer is unreachable";
                     c->remove_now_ = true;
+                    c->peer_gone_ = (status == NIXL_ERR_REMOTE_DISCONNECT);
                 } else {
                     c->ack_sent_done_ = true;
                 }
@@ -553,23 +582,28 @@ nixlLibfabricEngine::sendCloseMessage(const std::shared_ptr<nixlLibfabricConnect
         ack ? nixlLibfabricRailManager::ControlMessageType::CLOSE_ACK :
               nixlLibfabricRailManager::ControlMessageType::CLOSE,
         req,
-        rail_it->second[0],
+        path->dest,
         std::move(on_complete));
 }
 
 void
 nixlLibfabricEngine::removeClosed(const std::shared_ptr<nixlLibfabricConnection> &conn) {
-    PeerMailbox peer;
+    PeerGen peer;
+    bool peer_gone;
     {
         std::lock_guard<std::mutex> hlk(conn->handshake_mutex_);
-        peer = conn->peer_mbx_;
+        peer = conn->peer_gen_;
+    }
+    {
+        std::lock_guard<std::mutex> lock(close_mutex_);
+        peer_gone = conn->peer_gone_;
     }
 
-    // Remove only if the peer can release its side and can be probed before a reconnect.
-    // Otherwise (no answer and no handshake ever seen, or a peer without AV cleanup) keep the
-    // entries, as NIXL did before: removing one side alone breaks the next reconnect.
+    // Remove if the peer releases its side too, or is gone. Otherwise (no answer and no
+    // handshake ever seen, or a peer without AV cleanup) keep the entries, as NIXL did before:
+    // removing one side alone would hang the next connection's first transfer.
     const int64_t outstanding = conn->inflight_.load(std::memory_order_seq_cst);
-    const bool remove = peer.valid;
+    const bool remove = peer.valid || peer_gone;
     if (remove) {
         if (test_delay_remove_.count() > 0) {
             std::this_thread::sleep_for(test_delay_remove_);
@@ -579,6 +613,11 @@ nixlLibfabricEngine::removeClosed(const std::shared_ptr<nixlLibfabricConnection>
             conn->force_removed_.store(true, std::memory_order_release);
         }
         nixl_status_t status = rail_manager_.removeAllAddresses(conn->rail_remote_addr_list_);
+        if (conn->ctrl_addr_ != FI_ADDR_UNSPEC && rail_manager_.hasControlRail()) {
+            if (rail_manager_.getControlRail().removeAddress(conn->ctrl_addr_) != NIXL_SUCCESS) {
+                status = NIXL_ERR_BACKEND;
+            }
+        }
         if (status != NIXL_SUCCESS) {
             NIXL_WARN << "Some AV entries for " << conn->remoteAgent_ << " could not be removed";
         }
@@ -586,28 +625,32 @@ nixlLibfabricEngine::removeClosed(const std::shared_ptr<nixlLibfabricConnection>
         NIXL_WARN << "Keeping AV entries for " << conn->remoteAgent_
                   << ": it never told us it can release its side";
     }
+
+    std::optional<std::string> deferred;
     {
         std::lock_guard<std::mutex> lock(close_mutex_);
         auto it = closing_.find(conn->remoteAgent_);
         if (it != closing_.end() && it->second == conn) {
             closing_.erase(it);
-        }
-        if (peer.valid) {
-            if (!tombstones_.count(conn->remoteAgent_)) {
-                tombstone_order_.push_back(conn->remoteAgent_);
-            }
-            tombstones_[conn->remoteAgent_] = peer;
-            while (tombstone_order_.size() > kMaxTombstones) {
-                tombstones_.erase(tombstone_order_.front());
-                tombstone_order_.pop_front();
+            // Same critical section as handleHandshake's check: no handshake is lost in between
+            auto d = deferred_handshakes_.find(conn->remoteAgent_);
+            if (d != deferred_handshakes_.end()) {
+                deferred = std::move(d->second);
+                deferred_handshakes_.erase(d);
             }
         }
     }
     close_cv_.notify_all();
     if (remove) {
         NIXL_INFO << "Removed AV entries for " << conn->remoteAgent_ << " ("
-                  << roleName(conn->close_role_) << ")"
-                  << (outstanding > 0 ? ", with operations still outstanding" : "");
+                  << roleName(conn->close_role_) << (conn->superseded_ ? ", superseded" : "") << ")"
+                  << (outstanding > 0 ? ", with operations still outstanding" : "")
+                  << (peer_gone ? ", peer gone" : "");
+    }
+    if (deferred) {
+        NIXL_DEBUG << "Answering the handshake " << conn->remoteAgent_
+                   << " sent while we were removing";
+        queueCmTask([this, payload = std::move(*deferred)]() { handleHandshake(payload); });
     }
 }
 
@@ -629,94 +672,4 @@ nixlLibfabricEngine::awaitLocalClose(const std::string &agent_name) {
         return NIXL_ERR_BACKEND;
     }
     return NIXL_SUCCESS;
-}
-
-nixl_status_t
-nixlLibfabricEngine::probePeerRemoved(const std::string &agent_name,
-                                      const std::array<char, LF_EP_NAME_MAX_LEN> &ctrl_endpoint,
-                                      const PeerMailbox &tomb) {
-    auto &rail0 = rail_manager_.getRail(0);
-    fi_addr_t dest = FI_ADDR_UNSPEC;
-    // No source mapping: the connection maps the address once it exists, and a concurrent
-    // handshake from the peer may already have mapped this same (deduplicated) entry.
-    nixl_status_t status = rail0.insertAddress(
-        ctrl_endpoint.data(), nixlLibfabricRail::kUnknownAgentIdx, &dest, /*map_source=*/false);
-    if (status != NIXL_SUCCESS) {
-        return status;
-    }
-    // A message from the peer on this entry means its provider state for it matters: the entry
-    // must then not be replaced (see reinsertQuietAddress()).
-    rail0.watchReceives(dest);
-
-    // Drop the probe entry, unless a connection to the peer has taken it over meanwhile
-    auto give_up = [&](nixl_status_t result) {
-        rail0.unwatchReceives(dest);
-        std::lock_guard<std::mutex> lock(connection_state_mutex_);
-        if (dest != FI_ADDR_UNSPEC && !connections_.count(agent_name)) {
-            rail0.removeAddress(dest);
-        }
-        return result;
-    };
-    // The provider reports a failed handshake trigger (the peer has exited) as an unnamed
-    // event. One arriving while we probe is most likely ours; failing on it is safe either way.
-    const uint64_t gone_before = rail0.peerGoneEvents();
-
-    const uint64_t probe_addr = nixlLibfabricMailbox::remoteProbeAddr(tomb.addr, mr_virt_addr_);
-    const uint64_t zero = 0;
-    const auto start = Clock::now();
-    const auto deadline = start + close_probe_timeout_;
-    auto attempt_start = start;
-    int triggers = 1;
-
-    while (true) {
-        const int ret = rail0.injectWrite(&zero, sizeof(zero), dest, probe_addr, tomb.key);
-        if (ret == 0) {
-            rail0.unwatchReceives(dest);
-            NIXL_DEBUG << "Close probe of " << agent_name << ": the peer holds no old entry for us ("
-                       << triggers << " trigger(s), "
-                       << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() -
-                                                                                start)
-                              .count()
-                       << " ms)";
-            return NIXL_SUCCESS;
-        }
-        if (ret != -FI_EAGAIN) {
-            NIXL_ERROR << "Close probe of " << agent_name << " failed: " << fi_strerror(-ret);
-            return give_up(NIXL_ERR_BACKEND);
-        }
-        if (!progress_thread_enabled_) {
-            rail0.progressCompletionQueue();
-        }
-        if (rail0.peerGoneEvents() != gone_before) {
-            NIXL_ERROR << "Close probe of " << agent_name
-                       << ": the provider could not reach the peer; it appears to have exited";
-            return give_up(NIXL_ERR_REMOTE_DISCONNECT);
-        }
-        const auto now = Clock::now();
-        if (now >= deadline) {
-            NIXL_ERROR << "Peer " << agent_name << " still holds our old connection after "
-                       << close_probe_timeout_.count()
-                       << " ms; not re-adding it, to avoid a provider abort on the peer";
-            return give_up(NIXL_ERR_BACKEND);
-        }
-        if (now - attempt_start >= kProbeRetrigger) {
-            // This entry's trigger reached a peer that still held its old entry for us. Swap in a
-            // fresh entry, whose trigger the peer answers once it has removed us.
-            std::lock_guard<std::mutex> lock(connection_state_mutex_);
-            if (connections_.count(agent_name)) {
-                // The peer connected to us meanwhile, which it does only from a fresh entry
-                rail0.unwatchReceives(dest);
-                return NIXL_SUCCESS;
-            }
-            bool reinserted = false;
-            status = rail0.reinsertQuietAddress(ctrl_endpoint.data(), dest, reinserted);
-            if (status != NIXL_SUCCESS) {
-                rail0.unwatchReceives(dest);
-                return NIXL_ERR_BACKEND;
-            }
-            triggers += reinserted ? 1 : 0;
-            attempt_start = now;
-        }
-        std::this_thread::sleep_for(kProbePoll);
-    }
 }

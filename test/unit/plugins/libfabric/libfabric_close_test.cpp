@@ -16,8 +16,10 @@
  */
 
 // Disconnect releases the peer's AV entries on both sides (libfabric_close.cpp), and a peer
-// that reconnects afterwards still exchanges messages: a fresh AV entry restarts the provider's
-// message ids, so a side that kept its old entry would drop or abort on the new traffic.
+// that reconnects afterwards still exchanges messages. Control messages travel on the efa-direct
+// control rail, which keeps no per-peer message ids, so a reconnect can never trip the efa
+// fabric's "packet already processed" abort; the close rules keep transfers off half-removed
+// entries.
 
 #include <chrono>
 #include <cstdlib>
@@ -26,28 +28,12 @@
 #include <thread>
 
 #include "libfabric_backend.h"
-#include "libfabric_mailbox.h"
 #include "test_utils.h"
 
 using namespace std;
 using namespace std::chrono;
 
-using Mailbox = nixlLibfabricMailbox;
-
 static const milliseconds kWait(20000);
-
-static void
-testGens() {
-    Mailbox mbx;
-    uint32_t prev = mbx.nextGen();
-    nixl_exit_on_failure(prev != 0, "gen 0 is reserved");
-    for (int i = 0; i < 1000; ++i) {
-        uint32_t gen = mbx.nextGen();
-        nixl_exit_on_failure(gen != 0 && gen != prev, "gens are nonzero and fresh");
-        prev = gen;
-    }
-    cout << "gens OK" << endl;
-}
 
 static nixlLibfabricEngine *
 createEngine(const string &name, bool av_cleanup = true) {
@@ -57,7 +43,6 @@ createEngine(const string &name, bool av_cleanup = true) {
         custom_params["av_cleanup"] = "false";
     }
     custom_params["close_timeout_ms"] = "3000";
-    custom_params["close_probe_timeout_ms"] = "10000";
 
     init.enableProgTh = true;
     init.pthrDelay = 100;
@@ -178,7 +163,8 @@ testCrossing() {
     cout << "crossing OK" << endl;
 }
 
-// B is slow to remove: A's reconnect must wait for B (the RDMA probe), not race it.
+// B is slow to remove: A's reconnect must wait for B (B answers A's handshake only once its
+// removal is done), not race it.
 static void
 testSlowPeer() {
     Pair p("SlowA", "SlowB");
@@ -188,14 +174,31 @@ testSlowPeer() {
     auto t0 = steady_clock::now();
     nixl_exit_on_failure(p.a->loadRemoteConnInfo(p.nb, p.cb) == NIXL_SUCCESS,
                          "reload a<-b while b is removing");
-    auto waited = duration_cast<milliseconds>(steady_clock::now() - t0);
     nixl_exit_on_failure(p.a->connect(p.nb) == NIXL_SUCCESS, "reconnect a->b");
+    auto waited = duration_cast<milliseconds>(steady_clock::now() - t0);
     pingNotif(p.a, p.na, p.b, p.nb, "after-slow");
     pingNotif(p.b, p.nb, p.a, p.na, "after-slow-back");
     nixl_exit_on_failure(waited >= milliseconds(1000),
-                         "reconnect did not wait for the slow peer (" +
-                             to_string(waited.count()) + " ms)");
+                         "reconnect did not wait for the slow peer (" + to_string(waited.count()) +
+                             " ms)");
     cout << "slow peer OK: reconnect waited " << waited.count() << " ms" << endl;
+}
+
+// A reconnects while B never heard of the close (B's app reloads nothing): B holds A's old
+// connection when A's new handshake arrives, and must drop it before answering.
+static void
+testSupersede() {
+    Pair p("SupA", "SupB");
+    connectBoth(p);
+    pingNotif(p.a, p.na, p.b, p.nb, "before");
+    // SupB drops A's CLOSE (test hook), so A removes on its close timeout while B keeps A's
+    // old connection; A's reload waits for its own removal, then its new handshake reaches B.
+    nixl_exit_on_failure(p.a->disconnect(p.nb) == NIXL_SUCCESS, "disconnect a");
+    nixl_exit_on_failure(p.a->loadRemoteConnInfo(p.nb, p.cb) == NIXL_SUCCESS, "reload a<-b");
+    nixl_exit_on_failure(p.a->connect(p.nb) == NIXL_SUCCESS, "reconnect a->b");
+    pingNotif(p.a, p.na, p.b, p.nb, "after");
+    pingNotif(p.b, p.nb, p.a, p.na, "after-back");
+    cout << "supersede OK" << endl;
 }
 
 // With the exchange off, entries are kept as before and reconnect still works.
@@ -214,12 +217,13 @@ main(int argc, char **argv) {
     // Engines read the hook at creation; only SlowB is affected.
     setenv("NIXL_LIBFABRIC_TEST_DELAY_REMOVE_MS", "2000", 1);
     setenv("NIXL_LIBFABRIC_TEST_DELAY_REMOVE_AGENT", "SlowB", 1);
+    setenv("NIXL_LIBFABRIC_TEST_DROP_CLOSE_AGENT", "SupB", 1);
 
     int cycles = argc > 1 ? atoi(argv[1]) : 20;
-    testGens();
     testCycles(cycles);
     testCrossing();
     testSlowPeer();
+    testSupersede();
     testDisabled();
     cout << "libfabric_close_test OK" << endl;
     return 0;

@@ -30,6 +30,7 @@
 #include <unordered_set>
 #include <deque>
 #include <functional>
+#include <optional>
 
 #include "nixl.h"
 #include "backend/backend_engine.h"
@@ -39,7 +40,6 @@
 #include "libfabric/libfabric_rail_manager.h"
 #include "libfabric/libfabric_common.h"
 #include "libfabric_connection.h"
-#include "libfabric_mailbox.h"
 
 #ifdef HAVE_CUDA
 #ifdef __HIP_PLATFORM_AMD__
@@ -230,25 +230,23 @@ private:
      * close_mutex_, then cm_mutex_ / pending_handshake_mutex_ / a connection's handshake_mutex_.
      */
     bool av_cleanup_enabled_ = false; // disconnect releases AV entries on both sides
-    bool mr_virt_addr_ = true; // rail 0 uses FI_MR_VIRT_ADDR (remote addresses are virtual)
     std::chrono::milliseconds close_timeout_{NIXL_LIBFABRIC_DEFAULT_CLOSE_TIMEOUT_MS};
-    std::chrono::milliseconds close_probe_timeout_{NIXL_LIBFABRIC_DEFAULT_CLOSE_PROBE_TIMEOUT_MS};
     std::chrono::milliseconds test_delay_remove_{0}; // test hook, see initCloseExchange()
-    bool test_skip_probe_ = false; // test hook: reconnect without the probe (reproduces 4104)
-    nixlLibfabricMailbox mailbox_;
+    bool test_drop_close_ = false; // test hook: ignore incoming CLOSE, see initCloseExchange()
+    std::atomic<uint32_t> next_gen_{0}; // see nextGen()
     mutable std::mutex close_mutex_;
     std::condition_variable close_cv_;
     // Connections that left connections_ and have not finished removing their AV entries
     std::unordered_map<std::string, std::shared_ptr<nixlLibfabricConnection>> closing_;
-    // Peers we removed: where their state word for us lives, for the reconnect probe
-    std::unordered_map<std::string, nixlLibfabricConnection::PeerMailbox> tombstones_;
-    std::deque<std::string> tombstone_order_;
+    // Handshakes that arrived while we were still removing that peer's old entries; answered
+    // once the removal is done (under close_mutex_)
+    std::unordered_map<std::string, std::string> deferred_handshakes_;
     // Peers that closed on us while our app may still hold their metadata: posts to them
     // fail with NIXL_ERR_REMOTE_DISCONNECT until the app invalidates or reloads them
     std::unordered_set<std::string> closed_by_peer_;
-    // Peer mailboxes from handshakes that arrived before the connection existed
+    // Peer gens from handshakes that arrived before the connection existed
     // (under pending_handshake_mutex_)
-    std::unordered_map<std::string, nixlLibfabricConnection::PeerMailbox> pending_peer_mbx_;
+    std::unordered_map<std::string, nixlLibfabricConnection::PeerGen> pending_peer_gen_;
 
     // Progress thread for rail CQs
     std::thread progress_thread_;
@@ -319,8 +317,19 @@ private:
 
     // Common connection creation helper
     nixl_status_t
-    createAgentConnection(const std::string &agent_name,
-                          const std::vector<std::array<char, 56>> &data_rail_endpoints);
+    createAgentConnection(
+        const std::string &agent_name,
+        const std::vector<std::array<char, 56>> &data_rail_endpoints,
+        const std::optional<std::array<char, LF_EP_NAME_MAX_LEN>> &ctrl_endpoint = std::nullopt);
+
+    // Where control messages to conn go: the control rail if both sides have one, else rail 0.
+    struct ControlPath {
+        nixlLibfabricRail *rail;
+        fi_addr_t dest;
+    };
+
+    std::optional<ControlPath>
+    controlPath(const nixlLibfabricConnection &conn) const;
 
     // Private notification implementation with unified binary notification system
     nixl_status_t
@@ -379,7 +388,7 @@ private:
     // a reply to a peer's fresh (has_conn) handshake. If the peer may not have seen us
     // (i.e. never sent us a handshake), embed our own connection info in the message.
     nixl_status_t
-    sendHandshakeTo(const nixlLibfabricConnection &conn) const;
+    sendHandshakeTo(const std::shared_ptr<nixlLibfabricConnection> &conn) const;
 
     // Records that a peer has us in its address vectors, so we may start sending to it.
     // Will load the peer's connection info from the handshake payload, if it's a new peer.
@@ -401,10 +410,17 @@ private:
     // Engine teardown: close every connection and wait briefly for the exchanges.
     void
     finiCloseExchange();
-    // Record the peer mailbox carried by a handshake.
+    // Record the peer gen carried by a handshake.
     void
-    applyPeerMailbox(const std::string &agent_name,
-                     const nixlLibfabricConnection::PeerMailbox &mbx);
+    applyPeerGen(const std::string &agent_name, const nixlLibfabricConnection::PeerGen &gen);
+    // A fresh, nonzero connection generation.
+    uint32_t
+    nextGen();
+    // Handshake path: the peer reconnected with a new gen while we hold its old connection.
+    // Closes the old one without an exchange and answers raw_payload once its entries are gone.
+    void
+    supersedeLocked(const std::shared_ptr<nixlLibfabricConnection> &conn,
+                    const std::string &raw_payload);
     // Start closing conn. Caller holds connection_state_mutex_ and has erased conn from
     // connections_.
     void
@@ -416,7 +432,7 @@ private:
     void
     processCloseMessage(uint64_t msg_type,
                         const std::string &peer_name,
-                        const nixlLibfabricConnection::PeerMailbox &peer_mbx);
+                        const nixlLibfabricConnection::PeerGen &peer_gen);
     // CM thread: advance every open close.
     void
     driveCloses();
@@ -429,12 +445,6 @@ private:
     // Reconnect side: wait for our own close of agent_name to finish.
     nixl_status_t
     awaitLocalClose(const std::string &agent_name);
-    // Reconnect side: wait until the peer holds no old entry for us (its provider answers a
-    // fresh address of ours with a handshake).
-    nixl_status_t
-    probePeerRemoved(const std::string &agent_name,
-                     const std::array<char, LF_EP_NAME_MAX_LEN> &ctrl_endpoint,
-                     const nixlLibfabricConnection::PeerMailbox &tomb);
     // Status for a post to an agent that has no live connection.
     nixl_status_t
     missingConnStatus(const std::string &agent_name) const;
@@ -443,7 +453,7 @@ private:
     beginPost(nixlLibfabricConnection &conn);
     static void
     endPost(nixlLibfabricConnection &conn);
-    // Body of loadRemoteConnInfo. from_handshake: called from handleHandshake (no probe).
+    // Body of loadRemoteConnInfo. from_handshake: called from handleHandshake.
     nixl_status_t
     loadRemoteConnInfoImpl(const std::string &remote_agent,
                            const std::string &remote_conn_info,

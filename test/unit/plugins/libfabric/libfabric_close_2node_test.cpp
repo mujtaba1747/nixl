@@ -132,8 +132,8 @@ main(int argc, char **argv) {
 
     if (tag.rfind("dead", 0) == 0) {
         // A closes B, B dies without any teardown, then A reloads B's stale connection info.
-        // The probe's handshake trigger goes to a QP that no longer exists: A must get an error
-        // back, not have the EFA provider abort it.
+        // A's handshake goes to a QP that no longer exists: connect must fail fast with an
+        // error, not wait out the handshake timeout or have the EFA provider abort A.
         const string dead_marker = dir + "/" + nb + ".dead";
         if (rank == 0) {
             sendNotif(e, peer, "hello");
@@ -143,8 +143,14 @@ main(int argc, char **argv) {
             this_thread::sleep_for(seconds(2)); // let the process and its QPs go
             auto t0 = steady_clock::now();
             nixl_status_t st = e->loadRemoteConnInfo(peer, theirs);
+            if (st == NIXL_SUCCESS) {
+                st = e->connect(peer);
+            }
             long ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
-            nixl_exit_on_failure(st != NIXL_SUCCESS, "reload of a dead peer succeeded");
+            nixl_exit_on_failure(st != NIXL_SUCCESS, "reconnect to a dead peer succeeded");
+            nixl_exit_on_failure(ms < 10000,
+                                 "reconnect to a dead peer took " + to_string(ms) + " ms");
+            nixl_exit_on_failure(e->disconnect(peer) == NIXL_SUCCESS, "disconnect dead peer");
             cout << self << ": reload of the dead peer failed cleanly with status " << st
                  << " after " << ms << " ms" << endl;
             delete e;
@@ -182,9 +188,9 @@ main(int argc, char **argv) {
             waitNotif(e, peer, "r" + to_string(i));
         }
         cout << self << ": " << cycles << " cycles in "
-             << duration_cast<milliseconds>(steady_clock::now() - t0).count()
-             << " ms, reload avg " << (cycles ? total_reload_ms / cycles : 0) << " ms max "
-             << max_reload_ms << " ms" << endl;
+             << duration_cast<milliseconds>(steady_clock::now() - t0).count() << " ms, reload avg "
+             << (cycles ? total_reload_ms / cycles : 0) << " ms max " << max_reload_ms << " ms"
+             << endl;
         sendNotif(e, peer, "done");
         waitNotif(e, peer, "done-back");
     } else {

@@ -27,7 +27,6 @@
 #include <vector>
 
 #include "libfabric/libfabric_rail.h"
-#include "libfabric_mailbox.h"
 
 /** Multi-rail connection metadata for remote agents */
 struct nixlLibfabricConnection : public nixlBackendConnMD {
@@ -46,6 +45,9 @@ struct nixlLibfabricConnection : public nixlBackendConnMD {
     std::unordered_map<size_t, std::vector<fi_addr_t>>
         rail_remote_addr_list_; // Rail libfabric addresses. key=rail id.
     std::vector<char *> src_ep_names_; // Rail endpoint names
+    // The peer's control-rail address in our control rail's AV, or FI_ADDR_UNSPEC if either
+    // side has no control rail (control messages then use rail 0, and AV cleanup is off).
+    fi_addr_t ctrl_addr_ = FI_ADDR_UNSPEC;
     std::atomic<ConnectionState> overall_state_; // Current connection state
 
     // Set once the peer holds our endpoints in its AV, so it can attribute our traffic.
@@ -55,6 +57,9 @@ struct nixlLibfabricConnection : public nixlBackendConnMD {
     // NIXL_ERR_MISMATCH. rejected_peer_proto_ver_ is written under handshake_mutex_ first.
     std::atomic<bool> handshake_rejected_{false};
     uint16_t rejected_peer_proto_ver_ = 0;
+    // Set when our handshake send failed because the peer's endpoint is gone, so
+    // establishConnection() fails fast instead of waiting out the handshake timeout.
+    std::atomic<bool> handshake_unreachable_{false};
     std::mutex handshake_mutex_;
     std::condition_variable handshake_cv_;
 
@@ -69,17 +74,16 @@ struct nixlLibfabricConnection : public nixlBackendConnMD {
     // release our AV entries for this peer.
     uint32_t my_gen_ = 0;
 
-    // The peer's mailbox and its gen for this connection, from its handshake or close message
-    // (under handshake_mutex_). known: the peer told us; valid: it releases its side too (gen
-    // is nonzero), so we may remove ours and probe its mailbox before reconnecting.
-    struct PeerMailbox {
+    // The peer's gen for this connection, from its handshake or close message (under
+    // handshake_mutex_). known: the peer told us; valid: it releases its side too (gen is
+    // nonzero, and both sides have a control rail), so we may remove ours.
+    struct PeerGen {
         bool known = false;
         bool valid = false;
-        uint64_t addr = 0;
-        uint64_t key = 0;
         uint32_t gen = 0;
     };
-    PeerMailbox peer_mbx_;
+
+    PeerGen peer_gen_;
 
     // Our operations to this peer that have been posted and not completed: RDMA requests and
     // control sends. A post first takes a posting token and checks closing_, adds one per
@@ -100,6 +104,10 @@ struct nixlLibfabricConnection : public nixlBackendConnMD {
     bool ack_received_ = false;
     bool ack_sent_done_ = false; // our CLOSE_ACK send has completed (or failed)
     bool remove_now_ = false; // a send failed or the peer is gone: remove without waiting
+    bool peer_gone_ = false; // a control send to the peer found its endpoint gone
+    // The peer reconnected with a new gen: it has removed its old entries for us. Ours are
+    // removed without a CLOSE_ACK (the peer expects none), then its handshake is answered.
+    bool superseded_ = false;
     std::chrono::steady_clock::time_point close_deadline_{};
 };
 

@@ -44,7 +44,8 @@ class nixlLibfabricConnection;
  *
  */
 struct nixlLibfabricReq {
-    fi_context ctx; ///< Libfabric context for operation tracking
+    // fi_context2: efa-direct (the control rail) needs FI_CONTEXT2 below libfabric API 2.7
+    fi_context2 ctx; ///< Libfabric context for operation tracking
     size_t rail_id; ///< Rail ID that owns this request
     size_t pool_index; ///< Index in the pool for deque compatibility
     uint32_t xfer_id; ///< Pre-assigned globally unique transfer ID
@@ -79,7 +80,7 @@ struct nixlLibfabricReq {
           remote_addr(0),
           local_mr(nullptr),
           remote_key(0) {
-        memset(&ctx, 0, sizeof(fi_context));
+        memset(&ctx, 0, sizeof(ctx));
     }
 };
 
@@ -403,11 +404,23 @@ public:
     char ep_name[LF_EP_NAME_MAX_LEN]; ///< Endpoint name for connection setup
     struct fid_ep *endpoint; ///< Libfabric endpoint handle
 
-    /** Initialize libfabric rail with all resources */
+    /** Rail id of the control rail (see control_only below); never an index into rails_ */
+    static constexpr uint16_t kControlRailId = 0xFFFF;
+
+    /** Initialize libfabric rail with all resources.
+     *
+     * control_only opens an efa-direct endpoint for NIXL's two-sided control messages
+     * (handshake, notifications, close) on the given EFA device, instead of a data rail.
+     * efa-direct keeps no per-peer protocol state (no message ids, no provider handshake), so
+     * either side may remove and re-insert the other's address at any time; on the efa fabric
+     * that aborts the receiver with "packet already processed". Messages only, host memory,
+     * at most one MTU (checked against NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE).
+     */
     nixlLibfabricRail(const std::string &device,
                       const std::string &provider,
                       uint16_t id,
-                      enum fi_hmem_iface runtime);
+                      enum fi_hmem_iface runtime,
+                      bool control_only = false);
 
     /** Destroy rail and cleanup all libfabric resources */
     ~nixlLibfabricRail();
@@ -460,10 +473,7 @@ public:
     // Address vector management methods
     /** Insert remote endpoint address into address vector, and map it to agent_idx */
     nixl_status_t
-    insertAddress(const void *addr,
-                  uint32_t agent_idx,
-                  fi_addr_t *fi_addr_out,
-                  bool map_source = true) const;
+    insertAddress(const void *addr, uint32_t agent_idx, fi_addr_t *fi_addr_out) const;
 
     /** Remove address from address vector, and drop its source-address mapping */
     nixl_status_t
@@ -540,36 +550,15 @@ public:
     void
     setHandshakeCallback(std::function<void(const std::string &)> callback);
 
-    /** CLOSE and CLOSE_ACK receive callback: (msg_type, payload). Rail 0 only. */
-    void
-    setCloseCallback(std::function<void(uint64_t, const std::string &)> callback);
-
-    /** fi_inject_write under the endpoint lock, without retries. Returns libfabric's code:
-     *  0, -FI_EAGAIN (e.g. the peer's provider handshake has not arrived yet), or an error. */
-    int
-    injectWrite(const void *buf,
-                size_t len,
-                fi_addr_t dest,
-                uint64_t remote_addr,
-                uint64_t remote_key) const;
-
-    /** Provider events saying a peer could not be reached (from the EQ; peers unnamed). */
-    uint64_t
-    peerGoneEvents() const {
-        return peer_gone_events_.load(std::memory_order_acquire);
+    /** True for the efa-direct control rail. */
+    bool
+    isControlOnly() const {
+        return control_only_;
     }
 
-    /** Track whether any completion arrives from fi_addr (the close probe's entry). */
+    /** CLOSE and CLOSE_ACK receive callback: (msg_type, payload). Control rail only. */
     void
-    watchReceives(fi_addr_t fi_addr) const;
-    void
-    unwatchReceives(fi_addr_t fi_addr) const;
-
-    /** Remove fi_addr and insert addr again, giving the provider a fresh peer for it, unless a
-     *  completion from fi_addr arrived since it was watched (then the peer's state on this entry
-     *  matters and it is kept). reinserted says which; fi_addr is updated. */
-    nixl_status_t
-    reinsertQuietAddress(const void *addr, fi_addr_t &fi_addr, bool &reinserted) const;
+    setCloseCallback(std::function<void(uint64_t, const std::string &)> callback);
 
     /**
      * @brief Enable or disable a progress thread that handles CQ draining.
@@ -671,13 +660,6 @@ private:
     std::function<void(uint16_t, uint32_t, uint32_t)> xferErrorCallback;
     std::function<void(uint64_t, const std::string &)> closeCallback;
 
-    // Close probe: entries whose incoming completions are noted (see watchReceives())
-    mutable std::mutex rx_watch_mutex_;
-    mutable std::unordered_map<fi_addr_t, bool> rx_watch_;
-    mutable std::atomic<int> rx_watch_count_{0};
-    void
-    noteWatchedReceives(const fi_addr_t *src_addrs, int count) const;
-
     // EQ: read on idle progress calls and on one busy call in kEqPollEvery + 1
     static constexpr uint32_t kEqPollEvery = 63;
     mutable std::atomic<uint32_t> eq_poll_tick_{0};
@@ -696,6 +678,8 @@ private:
 
     // Provider capability flags
     bool provider_supports_hmem_;
+    // efa-direct control rail (see the constructor)
+    bool control_only_ = false;
 
     // System runtime type (CUDA, NEURON, or SYSTEM) this rail was created for
     enum fi_hmem_iface runtime_;

@@ -297,7 +297,7 @@ fi_eq_close_stub(struct fid *fid) {
     return 0;
 }
 
-static struct fi_ops fi_eq_fid_ops_stub{
+static struct fi_ops fi_eq_fid_ops_stub {
     .close = fi_eq_close_stub,
 };
 

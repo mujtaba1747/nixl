@@ -19,6 +19,7 @@
 #define NIXL_SRC_UTILS_LIBFABRIC_LIBFABRIC_RAIL_MANAGER_H
 
 #include <vector>
+#include <optional>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -136,6 +137,41 @@ public:
         return rails_.size();
     }
 
+    /** True if an efa-direct control rail is open (EFA only; see nixlLibfabricRail). */
+    bool
+    hasControlRail() const {
+        return ctrl_rail_ != nullptr;
+    }
+
+    /** The efa-direct control rail. Only valid if hasControlRail(). */
+    nixlLibfabricRail &
+    getControlRail() const {
+        return *ctrl_rail_;
+    }
+
+    /** The rail that owns a request: rails_[req->rail_id], or the control rail. */
+    nixlLibfabricRail &
+    railOf(const nixlLibfabricReq &req) const {
+        return req.rail_id == nixlLibfabricRail::kControlRailId ? *ctrl_rail_ :
+                                                                  *rails_[req.rail_id];
+    }
+
+    /** Every rail that receives control messages: rail 0, and the control rail if open. */
+    std::vector<nixlLibfabricRail *>
+    controlReceiveRails() const {
+        std::vector<nixlLibfabricRail *> out{rails_[0].get()};
+        if (ctrl_rail_) {
+            out.push_back(ctrl_rail_.get());
+        }
+        return out;
+    }
+
+    /** Insert a peer's control-rail address into our control rail's AV. */
+    nixl_status_t
+    insertControlAddress(const std::array<char, LF_EP_NAME_MAX_LEN> &endpoint,
+                         uint32_t agent_idx,
+                         fi_addr_t &fi_addr_out);
+
     /** Round-robin index of a descriptor into a selection array of `count` entries.
      * batch_write groups NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE consecutive descriptors per entry.
      * The FI_MORE flush precompute and the rail selection must agree, so both call this. */
@@ -192,7 +228,7 @@ public:
                        uint32_t agent_idx,
                        std::unordered_map<size_t, std::vector<fi_addr_t>> &fi_addrs_out,
                        std::vector<char *> &ep_names_out);
-    /** Remove every address a connection inserted (fi_av_remove), on all rails.
+    /** Remove every address a connection inserted (fi_av_remove), on all data rails.
      * Keeps going past a failure so one bad entry does not leak the rest.
      * @param fi_addrs Addresses per local rail id, as filled by insertAllAddresses
      * @return NIXL_SUCCESS, or the first error seen
@@ -366,6 +402,13 @@ public:
         const std::string &user_prefix,
         const std::string &serialized_data,
         std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> &data_endpoints_out) const;
+    /** As above, and the peer's control-rail endpoint, if it published one */
+    nixl_status_t
+    deserializeConnectionInfo(
+        const std::string &user_prefix,
+        const std::string &serialized_data,
+        std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> &data_endpoints_out,
+        std::optional<std::array<char, LF_EP_NAME_MAX_LEN>> &ctrl_endpoint_out) const;
 
     const nixlLibfabricTopology *
     getTopology() const {
@@ -403,6 +446,8 @@ private:
 
     // Rail allocation
     std::vector<std::unique_ptr<nixlLibfabricRail>> rails_;
+    // efa-direct endpoint for control messages, on rail 0's device (EFA only)
+    std::unique_ptr<nixlLibfabricRail> ctrl_rail_;
 
     size_t num_rails_;
 

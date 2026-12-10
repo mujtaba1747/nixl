@@ -65,25 +65,24 @@ constexpr const char *NIXL_HANDSHAKE_TAG_V1_IDX = "idx";
 constexpr const char *NIXL_HANDSHAKE_TAG_NAME = "name";
 constexpr const char *NIXL_HANDSHAKE_TAG_HAS_CONN = "has_conn";
 constexpr const char *NIXL_HANDSHAKE_TAG_CONN = "conn";
-// Sender's close mailbox (protocol version 3): where the receiver can RDMA-read the sender's
-// state word for this connection. See libfabric_mailbox.h.
-constexpr const char *NIXL_HANDSHAKE_TAG_MBX_ADDR = "mbx_addr";
-constexpr const char *NIXL_HANDSHAKE_TAG_MBX_KEY = "mbx_key";
-constexpr const char *NIXL_HANDSHAKE_TAG_MBX_GEN = "mbx_gen";
+// Generation of the sender's connection to the receiver (protocol version 4). Nonzero: the
+// sender releases its AV entries on disconnect (libfabric_close.cpp).
+constexpr const char *NIXL_HANDSHAKE_TAG_GEN = "gen";
 
 // CLOSE / CLOSE_ACK SerDes tag names
 constexpr const char *NIXL_CLOSE_TAG_NAME = "name"; // sender's agent name
-constexpr const char *NIXL_CLOSE_TAG_GEN = "gen"; // sender's mailbox gen for this connection
+constexpr const char *NIXL_CLOSE_TAG_GEN = "gen"; // sender's gen for this connection
 
 // Close exchange defaults (backend params override them)
 #define NIXL_LIBFABRIC_DEFAULT_CLOSE_TIMEOUT_MS 5000
-#define NIXL_LIBFABRIC_DEFAULT_CLOSE_PROBE_TIMEOUT_MS 5000
 
 // Wire-protocol version of the libfabric plugin, exchanged in the handshake. Bump it on any
 // incompatible imm_data or control-message change. 1: 8-bit agent index in imm_data (sends
 // "idx", no "ver"). 2: senders are resolved from the completion's source address.
 // 3: close exchange (CLOSE, CLOSE_ACK) and the close mailbox in the handshake.
-#define NIXL_LIBFABRIC_PROTO_VERSION 3u
+// 4: control messages on an efa-direct endpoint (its address in the connection info), and the
+//    connection gen in the handshake instead of the mailbox.
+#define NIXL_LIBFABRIC_PROTO_VERSION 4u
 
 // The immediate data associated with an RDMA operation is 32 bits and is divided as follows:
 // | 4-bit MSG TYPE flag | 8-bit RESERVED | 16-bit XFER_ID | 4-bit SEQ_ID |
@@ -115,8 +114,8 @@ constexpr const char *NIXL_CLOSE_TAG_GEN = "gen"; // sender's mailbox gen for th
 // to a peer's fresh handshake. Carries protocol version, sender name, and
 // optionally connection info. See libfabric_handshake.cpp for wire-format details.
 #define NIXL_LIBFABRIC_MSG_HANDSHAKE 8
-// Close exchange (protocol version 3), see libfabric_close.cpp.
-// CLOSE and CLOSE_ACK are two-sided sends on rail 0.
+// Close exchange, see libfabric_close.cpp.
+// CLOSE and CLOSE_ACK are two-sided sends on the control rail.
 #define NIXL_LIBFABRIC_MSG_CLOSE 3
 #define NIXL_LIBFABRIC_MSG_CLOSE_ACK 5
 
