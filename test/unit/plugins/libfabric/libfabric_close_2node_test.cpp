@@ -49,6 +49,10 @@ createEngine(const string &name) {
     init.enableProgTh = true;
     init.pthrDelay = 100;
     init.localAgent = name;
+    const char *cleanup = getenv("CLOSE_TEST_AV_CLEANUP");
+    if (cleanup) {
+        custom_params["av_cleanup"] = cleanup;
+    }
     init.customParams = &custom_params;
     init.type = "LIBFABRIC";
     auto *engine = new nixlLibfabricEngine(&init);
@@ -110,6 +114,21 @@ sendNotif(nixlLibfabricEngine *e, const string &to, const string &msg) {
     nixl_exit_on_failure(st == NIXL_SUCCESS, "genNotif to " + to + ": " + to_string(st));
 }
 
+// With CLOSE_TEST_HOLD set, each process stops at <phase> (writes <dir>/<self>.<phase>) until
+// <dir>/release.<phase> appears, so device AH counts can be read with both processes alive.
+static void
+holdPoint(const string &dir, const string &self, const string &phase) {
+    if (!getenv("CLOSE_TEST_HOLD")) {
+        return;
+    }
+    publish(dir + "/" + self + "." + phase, "x");
+    cout << self << ": holding at " << phase << endl;
+    const string release = dir + "/release." + phase;
+    while (access(release.c_str(), F_OK) != 0) {
+        this_thread::sleep_for(milliseconds(200));
+    }
+}
+
 int
 main(int argc, char **argv) {
     nixl_exit_on_failure(argc >= 4, "usage: <shared dir> <tag> <cycles> [rank]");
@@ -126,6 +145,7 @@ main(int argc, char **argv) {
     nixl_exit_on_failure(e->getConnInfo(mine) == NIXL_SUCCESS, "getConnInfo");
     publish(dir + "/" + self + ".conn", mine);
     const string theirs = fetch(dir + "/" + peer + ".conn");
+    holdPoint(dir, self, "started"); // engine up, peer not loaded yet
 
     nixl_exit_on_failure(e->loadRemoteConnInfo(peer, theirs) == NIXL_SUCCESS, "load");
     nixl_exit_on_failure(e->connect(peer) == NIXL_SUCCESS, "connect");
@@ -206,7 +226,23 @@ main(int argc, char **argv) {
     }
     // Let the peer's last receive land before tearing down.
     this_thread::sleep_for(milliseconds(500));
-    e->disconnect(peer);
+    holdPoint(dir, self, "connected");
+    const char *cleanup = getenv("CLOSE_TEST_AV_CLEANUP");
+    if (rank == 0 || (cleanup && string(cleanup) == "false")) {
+        // With cleanup off A sends no DISCONNECT: B just lets go of A as well
+        e->disconnect(peer);
+    } else {
+        // B learns of the close from A; the app letting go of A afterwards is a no-op
+        auto deadline = steady_clock::now() + kWait;
+        while (e->genNotif(peer, "probe") != NIXL_ERR_REMOTE_DISCONNECT) {
+            nixl_exit_on_failure(steady_clock::now() < deadline, "A never closed us");
+            this_thread::sleep_for(milliseconds(1));
+        }
+        e->disconnect(peer);
+    }
+    // Both sides' closes finish (DONE and its send completion) well within this
+    this_thread::sleep_for(seconds(2));
+    holdPoint(dir, self, "closed");
     delete e;
     cout << self << " OK" << endl;
     return 0;
