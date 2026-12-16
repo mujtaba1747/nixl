@@ -239,6 +239,11 @@ nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold,
 
 nixlLibfabricRailManager::~nixlLibfabricRailManager() {
     NIXL_DEBUG << "Destroying rail manager";
+    // Close every endpoint before the EQ they are bound to. EFA can write the EQ while it drains
+    // an endpoint on close, so read it once more before closing it.
+    rails_.clear();
+    progressEventQueue();
+    event_queue_.reset();
 }
 
 nixl_status_t
@@ -384,9 +389,17 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
         rails_.clear();
         rails_.reserve(num_rails_);
 
+        if (!event_queue_) {
+            event_queue_ = std::make_unique<nixlLibfabricEventQueue>(provider_name);
+        }
+
         for (size_t i = 0; i < num_rails_; ++i) {
             rails_.emplace_back(std::make_unique<nixlLibfabricRail>(
-                efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_));
+                efa_devices[i],
+                provider_name,
+                static_cast<uint16_t>(i),
+                runtime_,
+                event_queue_.get()));
 
             // Initialize EFA device mapping
             efa_device_to_rail_map[efa_devices[i]] = i;
@@ -1249,6 +1262,12 @@ nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
                 first_error = status;
             }
         }
+    }
+
+    // EFA writes the EQ while a rail's CQ is read, so read it once after all rails' CQs. This is
+    // the progress path with and without the progress thread.
+    if (event_queue_) {
+        event_queue_->progress();
     }
 
     if (any_completions) {

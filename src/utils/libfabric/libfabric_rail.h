@@ -394,6 +394,49 @@ struct nixlLibfabricPostRequest {
     bool is_cuda_vram;
 };
 
+/** Event queue (EQ) shared by all rails' endpoints. The rail manager owns it.
+ *
+ * EFA reports errors that belong to no request on the EQ, and aborts on its own when no EQ is
+ * bound. With this EQ bound, NIXL logs those errors first. fi_eq_read() is thread safe, so any
+ * thread may call progress().
+ */
+class nixlLibfabricEventQueue {
+public:
+    /** Nothing is opened until open(). */
+    explicit nixlLibfabricEventQueue(const std::string &provider);
+
+    /** Open a fabric from attr, a rail's fabric attributes, and the EQ on it. Only the first
+     * call does anything. On failure, get() returns nullptr. */
+    void
+    open(struct fi_fabric_attr *attr);
+
+    /** Close the EQ, then its fabric. Every endpoint bound to it must be closed first. */
+    ~nixlLibfabricEventQueue();
+
+    nixlLibfabricEventQueue(const nixlLibfabricEventQueue &) = delete;
+    nixlLibfabricEventQueue &
+    operator=(const nixlLibfabricEventQueue &) = delete;
+
+    [[nodiscard]] struct fid_eq *
+    get() const {
+        return eq_;
+    }
+
+    /** Read and log up to NIXL_LIBFABRIC_EQ_BATCH_SIZE entries. On EFA, abort if any were read. */
+    void
+    progress() const;
+
+private:
+    struct fid_fabric *fabric_ = nullptr;
+    struct fid_eq *eq_ = nullptr;
+    std::string provider_name_;
+    bool open_attempted_ = false;
+    // EFA (provider "efa", which covers the "efa" and "efa-direct" fabrics) writes the EQ only
+    // for errors it can't report on the CQ, so any entry is fatal. Other providers' entries
+    // are logged only, since they may not be fatal.
+    bool abort_on_event_;
+};
+
 /** Individual libfabric rail managing fabric, domain, endpoint, CQ, and AV */
 class nixlLibfabricRail {
 public:
@@ -407,7 +450,8 @@ public:
     nixlLibfabricRail(const std::string &device,
                       const std::string &provider,
                       uint16_t id,
-                      enum fi_hmem_iface runtime);
+                      enum fi_hmem_iface runtime,
+                      nixlLibfabricEventQueue *event_queue = nullptr);
 
     /** Destroy rail and cleanup all libfabric resources */
     ~nixlLibfabricRail();
@@ -642,6 +686,7 @@ private:
     struct fid_domain *domain; // from rail_domains[rail_id]
     struct fid_cq *cq; // from rail_cqs[rail_id]
     struct fid_av *av; // from rail_avs[rail_id]
+    nixlLibfabricEventQueue *event_queue_; // shared, owned by the rail manager; may be null
 
     // Serializes every libfabric call on this rail's endpoint, CQ and AV. The rail opens its
     // domain with FI_THREAD_COMPLETION, under which the provider takes no locks for these
@@ -700,6 +745,15 @@ private:
 
     void
     pollForCompletions();
+
+    /** Read the shared EQ, if any. Called from FI_EAGAIN retry loops, which progress only this
+     * rail and so never reach the rail manager's EQ read. */
+    void
+    progressEventQueue() const {
+        if (event_queue_) {
+            event_queue_->progress();
+        }
+    }
 
     /** Record that fi_addr belongs to agent_idx. Called from insertAddress(). */
     void

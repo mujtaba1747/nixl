@@ -420,10 +420,103 @@ DataRequestPool::allocate(nixlLibfabricReq::OpType op_type, uint32_t req_id) {
 
 // Rail Class Implementation
 
+nixlLibfabricEventQueue::nixlLibfabricEventQueue(const std::string &provider)
+    : provider_name_(provider),
+      abort_on_event_(provider == "efa") {}
+
+void
+nixlLibfabricEventQueue::open(struct fi_fabric_attr *attr) {
+    // Rails are created one at a time, so only the first one gets here
+    if (open_attempted_) {
+        return;
+    }
+    open_attempted_ = true;
+
+    int ret = fi_fabric(attr, &fabric_, nullptr);
+    if (ret) {
+        NIXL_WARN << "fi_fabric for the EQ failed: " << fi_strerror(-ret)
+                  << "; running without an EQ";
+        fabric_ = nullptr;
+        return;
+    }
+
+    struct fi_eq_attr eq_attr = {};
+    eq_attr.wait_obj = FI_WAIT_NONE;
+    ret = fi_eq_open(fabric_, &eq_attr, &eq_, nullptr);
+    if (ret) {
+        NIXL_WARN << "fi_eq_open failed: " << fi_strerror(-ret) << "; running without an EQ";
+        eq_ = nullptr;
+    }
+}
+
+nixlLibfabricEventQueue::~nixlLibfabricEventQueue() {
+    if (eq_) {
+        int ret = fi_close(&eq_->fid);
+        if (ret) {
+            NIXL_WARN << "fi_close eq failed: " << fi_strerror(-ret);
+        }
+    }
+    if (fabric_) {
+        int ret = fi_close(&fabric_->fid);
+        if (ret) {
+            NIXL_WARN << "fi_close fabric for the EQ failed: " << fi_strerror(-ret);
+        }
+    }
+}
+
+void
+nixlLibfabricEventQueue::progress() const {
+    if (!eq_) {
+        return;
+    }
+    int eq_events = 0;
+    for (int i = 0; i < NIXL_LIBFABRIC_EQ_BATCH_SIZE; ++i) {
+        uint32_t event;
+        struct fi_eq_entry entry;
+        ssize_t rd = fi_eq_read(eq_, &event, &entry, sizeof(entry), 0);
+        if (rd == -FI_EAGAIN) {
+            break; // EQ is empty
+        }
+        if (rd == -FI_EAVAIL) {
+            struct fi_eq_err_entry eq_err = {};
+            ssize_t er = fi_eq_readerr(eq_, &eq_err, 0);
+            if (er == -FI_EAGAIN) {
+                break; // another thread read this error entry first
+            }
+            ++eq_events;
+            if (er < 0) {
+                if (abort_on_event_) {
+                    NIXL_FATAL << "EQ has an error, but fi_eq_readerr failed: "
+                               << fi_strerror(-er) << ", aborting";
+                }
+                NIXL_ERROR << "EQ has an error, but fi_eq_readerr failed: " << fi_strerror(-er);
+                break;
+            }
+            const char *prov_str =
+                fi_eq_strerror(eq_, eq_err.prov_errno, eq_err.err_data, nullptr, 0);
+            NIXL_ERROR << "EQ error (" << provider_name_ << "): "
+                       << (prov_str ? prov_str : "unknown") << " (err " << eq_err.err
+                       << ", prov_errno " << eq_err.prov_errno << ")";
+        } else if (rd >= 0) {
+            ++eq_events;
+            NIXL_ERROR << "EQ event " << event << " (" << provider_name_ << ")";
+        } else {
+            // e.g. -FI_EOVERRUN; the EQ can't be read further
+            ++eq_events;
+            NIXL_ERROR << "fi_eq_read failed: " << fi_strerror(-rd);
+            break;
+        }
+    }
+    if (eq_events > 0 && abort_on_event_) {
+        NIXL_FATAL << "Unrecoverable libfabric event (" << eq_events << " EQ event(s)), aborting";
+    }
+}
+
 nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
                                      const std::string &provider,
                                      uint16_t id,
-                                     enum fi_hmem_iface runtime)
+                                     enum fi_hmem_iface runtime,
+                                     nixlLibfabricEventQueue *event_queue)
     : rail_id(id),
       device_name(device),
       provider_name(provider),
@@ -438,6 +531,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
     endpoint = nullptr;
     cq = nullptr;
     av = nullptr;
+    event_queue_ = event_queue;
     memset(ep_name, 0, sizeof(ep_name));
 
     // Initialize all Libfabric resources for this rail
@@ -540,6 +634,11 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             throw std::runtime_error("fi_fabric failed for rail " + std::to_string(rail_id));
         }
         NIXL_INFO << "fabric_attr->name " << info->fabric_attr->name;
+
+        // The first rail opens the shared EQ, on a fabric with the same attributes as its own
+        if (event_queue_) {
+            event_queue_->open(info->fabric_attr);
+        }
         // Create domain for this rail
         ret = fi_domain(fabric, info, &domain, NULL);
         if (ret) {
@@ -594,6 +693,14 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
         if (ret) {
             NIXL_ERROR << "fi_ep_bind av failed for rail " << rail_id << ": " << fi_strerror(-ret);
             throw std::runtime_error("fi_ep_bind av failed for rail " + std::to_string(rail_id));
+        }
+
+        if (event_queue_ && event_queue_->get()) {
+            ret = fi_ep_bind(endpoint, &event_queue_->get()->fid, 0);
+            if (ret) {
+                NIXL_WARN << "fi_ep_bind eq failed for rail " << rail_id << ": "
+                          << fi_strerror(-ret) << "; running this rail without an EQ";
+            }
         }
 
         // On runtimes the shm provider cannot serve, disable it so that intra-node
@@ -1342,6 +1449,9 @@ nixlLibfabricRail::postSend(uint64_t immediate_data, fi_addr_t dest_addr, nixlLi
             // Resource temporarily unavailable - retry indefinitely for all providers
             attempt++;
 
+            // A broken endpoint can return FI_EAGAIN forever, so check the EQ here as well
+            progressEventQueue();
+
             // Log every N attempts to avoid log spam
             if (attempt % NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS == 0) {
                 NIXL_DEBUG << "fi_senddata still retrying EAGAIN on rail " << rail_id << " after "
@@ -1496,6 +1606,8 @@ nixlLibfabricRail::drainPostQueue() {
 
             if (ret == -FI_EAGAIN) {
                 pollForCompletions();
+                // A broken endpoint can return FI_EAGAIN forever, so check the EQ here as well
+                progressEventQueue();
             }
         }
 
@@ -1586,6 +1698,9 @@ nixlLibfabricRail::postWrite(const void *local_buffer,
             // Resource temporarily unavailable - retry indefinitely for all providers
             attempt++;
 
+            // A broken endpoint can return FI_EAGAIN forever, so check the EQ here as well
+            progressEventQueue();
+
             // Log every N attempts to avoid log spam
             if (attempt % NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS == 0) {
                 NIXL_DEBUG << "fi_writemsg still retrying EAGAIN on rail " << rail_id << " after "
@@ -1668,6 +1783,9 @@ nixlLibfabricRail::postRead(void *local_buffer,
             // SQ full - do inline CQ progress to free slots, then retry
             // Resource temporarily unavailable - retry indefinitely for all providers
             attempt++;
+
+            // A broken endpoint can return FI_EAGAIN forever, so check the EQ here as well
+            progressEventQueue();
 
             // Log every N attempts to avoid log spam
             if (attempt % NIXL_LIBFABRIC_LOG_INTERVAL_ATTEMPTS == 0) {

@@ -319,6 +319,14 @@ public:
     nixl_status_t
     progressActiveRails(ProgressCudaDevice cuda_device);
 
+    /** Read the EQ shared by all rails. For paths that read a rail's CQ directly. */
+    void
+    progressEventQueue() const {
+        if (event_queue_) {
+            event_queue_->progress();
+        }
+    }
+
     /** Validate that all rails are properly initialized
      * @return NIXL_SUCCESS if all rails initialized, error code otherwise
      */
@@ -425,6 +433,10 @@ private:
 
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;
+
+    // EQ bound to every rail's endpoint. Declared before rails_, and reset after them in the
+    // destructor, because it can only be closed once every endpoint bound to it is closed.
+    std::unique_ptr<nixlLibfabricEventQueue> event_queue_;
 
     // Rail allocation
     std::vector<std::unique_ptr<nixlLibfabricRail>> rails_;
