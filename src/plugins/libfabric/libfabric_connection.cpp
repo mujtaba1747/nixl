@@ -52,8 +52,7 @@ nixlLibfabricConnection::disconnect() {
         return NIXL_SUCCESS;
     }
 
-    // TODO: Implement disconnect logic to cleanup the AV Address Entries from both local and remote
-    // AV.
+    // AV entries are released by the engine's close exchange (libfabric_close.cpp).
     overall_state_.store(ConnectionState::DISCONNECTED, std::memory_order_release);
     NIXL_INFO << "Disconnected from agent: " << remoteAgent_;
     return NIXL_SUCCESS;

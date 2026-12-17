@@ -24,11 +24,13 @@
 #include <string>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <atomic>
 #include <thread>
 #include <ostream>
 #include <stack>
+#include <unordered_map>
 
 #include "nixl.h"
 #include "backend/backend_aux.h"
@@ -43,7 +45,8 @@ class nixlLibfabricConnection;
  *
  */
 struct nixlLibfabricReq {
-    fi_context ctx; ///< Libfabric context for operation tracking
+    // fi_context2: efa-direct (the control rail) needs FI_CONTEXT2 below libfabric API 2.7
+    fi_context2 ctx; ///< Libfabric context for operation tracking
     size_t rail_id; ///< Rail ID that owns this request
     size_t pool_index; ///< Index in the pool for deque compatibility
     uint32_t xfer_id; ///< Pre-assigned globally unique transfer ID
@@ -78,7 +81,7 @@ struct nixlLibfabricReq {
           remote_addr(0),
           local_mr(nullptr),
           remote_key(0) {
-        memset(&ctx, 0, sizeof(fi_context));
+        memset(&ctx, 0, sizeof(ctx));
     }
 };
 
@@ -402,11 +405,23 @@ public:
     char ep_name[LF_EP_NAME_MAX_LEN]; ///< Endpoint name for connection setup
     struct fid_ep *endpoint; ///< Libfabric endpoint handle
 
-    /** Initialize libfabric rail with all resources */
+    /** Rail id of the control rail (see control_only below); never an index into rails_ */
+    static constexpr uint16_t kControlRailId = 0xFFFF;
+
+    /** Initialize libfabric rail with all resources.
+     *
+     * control_only opens an efa-direct endpoint for NIXL's two-sided control messages
+     * (handshake, notifications, close) on the given EFA device, instead of a data rail.
+     * efa-direct keeps no per-peer protocol state (no message ids, no provider handshake), so
+     * either side may remove and re-insert the other's address at any time; on the efa fabric
+     * that aborts the receiver with "packet already processed". Messages only, host memory,
+     * at most one MTU (checked against NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE).
+     */
     nixlLibfabricRail(const std::string &device,
                       const std::string &provider,
                       uint16_t id,
-                      enum fi_hmem_iface runtime);
+                      enum fi_hmem_iface runtime,
+                      bool control_only = false);
 
     /** Destroy rail and cleanup all libfabric resources */
     ~nixlLibfabricRail();
@@ -536,6 +551,16 @@ public:
     void
     setHandshakeCallback(std::function<void(const std::string &)> callback);
 
+    /** True for the efa-direct control rail. */
+    bool
+    isControlOnly() const {
+        return control_only_;
+    }
+
+    /** CLOSE and CLOSE_ACK receive callback: (msg_type, payload). Control rail only. */
+    void
+    setCloseCallback(std::function<void(uint64_t, const std::string &)> callback);
+
     /**
      * @brief Enable or disable a progress thread that handles CQ draining.
      *
@@ -604,6 +629,7 @@ private:
     struct fid_domain *domain; // from rail_domains[rail_id]
     struct fid_cq *cq; // from rail_cqs[rail_id]
     struct fid_av *av; // from rail_avs[rail_id]
+    struct fid_eq *eq = nullptr; // provider errors (EFA only), see pollEventQueue()
 
     // Serializes every libfabric call on this rail's endpoint, CQ and AV. The rail opens its
     // domain with FI_THREAD_COMPLETION, under which the provider takes no locks for these
@@ -619,10 +645,14 @@ private:
     // Lock-free MPSC ring: main thread pushes, PT pops and posts
     using post_ring_t = MpscRing<nixlLibfabricPostRequest>;
     post_ring_t post_ring_;
+    // A post the provider kept refusing (FI_EAGAIN); the PT retries it before the ring
+    std::optional<nixlLibfabricPostRequest> stalled_post_;
 
     // the post/poll interleave ratio constants
     static constexpr size_t POST_MAX_BATCH_SIZE = 256;
     static constexpr size_t POST_POLL_INTERLEAVE_RATIO = 32;
+    // FI_EAGAIN retries (each after polling this rail's CQ) before drainPostQueue moves on
+    static constexpr unsigned POST_MAX_EAGAIN_POLLS = 64;
 
     // Whether a progress thread is handling CQ draining
     bool progress_thread_enabled_ = false;
@@ -633,6 +663,13 @@ private:
     std::function<void(uint64_t, uint32_t)> xferIdCallback;
     std::function<void(const std::string &)> handshakeCallback;
     std::function<void(uint16_t, uint32_t, uint32_t)> xferErrorCallback;
+    std::function<void(uint64_t, const std::string &)> closeCallback;
+
+    // EQ: read on idle progress calls and on one busy call in kEqPollEvery + 1
+    static constexpr uint32_t kEqPollEvery = 63;
+    mutable std::atomic<uint32_t> eq_poll_tick_{0};
+    void
+    pollEventQueue() const;
 
     // fi_addr_t -> local agent index, indexed directly by fi_addr_t (dense, as the AV is
     // FI_AV_TABLE). Written at connection setup, read on the completion path.
@@ -645,6 +682,8 @@ private:
 
     // Provider capability flags
     bool provider_supports_hmem_;
+    // efa-direct control rail (see the constructor)
+    bool control_only_ = false;
 
     // System runtime type (CUDA, NEURON, or SYSTEM) this rail was created for
     enum fi_hmem_iface runtime_;

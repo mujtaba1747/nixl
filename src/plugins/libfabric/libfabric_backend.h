@@ -29,6 +29,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <deque>
+#include <functional>
+#include <optional>
 
 #include "nixl.h"
 #include "backend/backend_engine.h"
@@ -128,6 +130,9 @@ private:
     std::atomic<bool> xfer_error_sent_; // Target already told about the failure
 
 public:
+    // Connection the transfer was posted on. Lets checkXfer report NIXL_ERR_REMOTE_DISCONNECT
+    // if the close exchange removed the peer's entries before every request completed.
+    std::shared_ptr<nixlLibfabricConnection> conn_;
     uint16_t post_xfer_id;
     const nixl_xfer_op_t operation_;
     const std::string remote_agent_;
@@ -217,8 +222,42 @@ private:
     std::mutex cm_mutex_;
     std::thread cm_thread_;
     std::condition_variable cm_cv_;
-    std::deque<std::shared_ptr<nixlLibfabricConnection>> pending_replies_;
+    std::deque<std::function<void()>> cm_tasks_;
     std::atomic<bool> cm_thread_stop_{false};
+
+    /*
+     * Close exchange (libfabric_close.cpp). Lock order: connection_state_mutex_, then
+     * close_mutex_, then cm_mutex_ / pending_handshake_mutex_ / a connection's handshake_mutex_.
+     */
+    bool av_cleanup_enabled_ = false; // disconnect releases AV entries on both sides
+    std::chrono::milliseconds close_timeout_{NIXL_LIBFABRIC_DEFAULT_CLOSE_TIMEOUT_MS};
+    // Test hooks (see initCloseExchange): lags injected into the close exchange to widen its
+    // windows. Each is a fixed delay, or uniform in [0, ms] with test_delay_random.
+    struct TestDelays {
+        std::chrono::milliseconds efa_remove{0}; // before removing the efa entries
+        std::chrono::milliseconds efa_remove_per_rail{0}; // between rails while removing them
+        std::chrono::milliseconds ctrl_remove{0}; // before removing the efa-direct entry
+        std::chrono::milliseconds close_msg{0}; // before acting on a received close message
+        bool random = false;
+    } test_delays_;
+    bool test_drop_close_ = false; // test hook: ignore incoming DISCONNECT
+    // Test hook (negative control): T sends DISCONNECT_ACK before removing its efa entries,
+    // which the protocol forbids; a fast reconnect then reaches T's old entries.
+    bool test_unsafe_ack_first_ = false;
+    std::atomic<uint32_t> next_gen_{0}; // see nextGen()
+    mutable std::mutex close_mutex_;
+    std::condition_variable close_cv_;
+    // Connections that left connections_ and have not finished removing their AV entries
+    std::unordered_map<std::string, std::shared_ptr<nixlLibfabricConnection>> closing_;
+    // Handshakes that arrived while we were still removing that peer's old entries; answered
+    // once the removal is done (under close_mutex_)
+    std::unordered_map<std::string, std::string> deferred_handshakes_;
+    // Peers that closed on us while our app may still hold their metadata: posts to them
+    // fail with NIXL_ERR_REMOTE_DISCONNECT until the app invalidates or reloads them
+    std::unordered_set<std::string> closed_by_peer_;
+    // Peer gens from handshakes that arrived before the connection existed
+    // (under pending_handshake_mutex_)
+    std::unordered_map<std::string, nixlLibfabricConnection::PeerGen> pending_peer_gen_;
 
     // Progress thread for rail CQs
     std::thread progress_thread_;
@@ -289,8 +328,19 @@ private:
 
     // Common connection creation helper
     nixl_status_t
-    createAgentConnection(const std::string &agent_name,
-                          const std::vector<std::array<char, 56>> &data_rail_endpoints);
+    createAgentConnection(
+        const std::string &agent_name,
+        const std::vector<std::array<char, 56>> &data_rail_endpoints,
+        const std::optional<std::array<char, LF_EP_NAME_MAX_LEN>> &ctrl_endpoint = std::nullopt);
+
+    // Where handshake, notification and XFER_ERROR messages to conn go: rail 0.
+    struct ControlPath {
+        nixlLibfabricRail *rail;
+        fi_addr_t dest;
+    };
+
+    std::optional<ControlPath>
+    controlPath(const nixlLibfabricConnection &conn) const;
 
     // Private notification implementation with unified binary notification system
     nixl_status_t
@@ -349,7 +399,7 @@ private:
     // a reply to a peer's fresh (has_conn) handshake. If the peer may not have seen us
     // (i.e. never sent us a handshake), embed our own connection info in the message.
     nixl_status_t
-    sendHandshakeTo(const nixlLibfabricConnection &conn) const;
+    sendHandshakeTo(const std::shared_ptr<nixlLibfabricConnection> &conn) const;
 
     // Records that a peer has us in its address vectors, so we may start sending to it.
     // Will load the peer's connection info from the handshake payload, if it's a new peer.
@@ -358,9 +408,75 @@ private:
     // Queues a re-establishment reply for the CM thread; dropped once teardown started.
     void
     queueHandshakeReply(std::shared_ptr<nixlLibfabricConnection> conn);
-    // CM thread body: sends queued re-establishment replies off the progress thread.
+    // Runs task on the CM thread (started on first use). False once teardown started.
+    bool
+    queueCmTask(std::function<void()> task);
+    // CM thread body: runs queued tasks off the progress thread, and drives open closes.
     void
     cmThread();
+
+    /* Close exchange (libfabric_close.cpp) */
+    void
+    initCloseExchange();
+    // Engine teardown: close every connection and wait briefly for the exchanges.
+    void
+    finiCloseExchange();
+    // Record the peer gen carried by a handshake.
+    void
+    applyPeerGen(const std::string &agent_name, const nixlLibfabricConnection::PeerGen &gen);
+    // A fresh, nonzero connection generation.
+    uint32_t
+    nextGen();
+    // Handshake path: the peer reconnected with a new gen while we hold its old connection.
+    // Closes the old one without an exchange and answers raw_payload once its entries are gone.
+    void
+    supersedeLocked(const std::shared_ptr<nixlLibfabricConnection> &conn,
+                    const std::string &raw_payload);
+    // Start closing conn. Caller holds connection_state_mutex_ and has erased conn from
+    // connections_.
+    void
+    startCloseLocked(const std::shared_ptr<nixlLibfabricConnection> &conn,
+                     nixlLibfabricConnection::CloseRole role);
+    // Progress thread: DISCONNECT / DISCONNECT_ACK / DISCONNECT_DONE received; hands off to the
+    // CM thread.
+    void
+    handleCloseMessage(uint64_t msg_type, const std::string &payload);
+    void
+    processCloseMessage(uint64_t msg_type,
+                        const std::string &peer_name,
+                        const nixlLibfabricConnection::PeerGen &peer_gen);
+    // CM thread: advance every open close.
+    void
+    driveCloses();
+    void
+    driveClose(const std::shared_ptr<nixlLibfabricConnection> &conn);
+    nixl_status_t
+    sendCloseMessage(const std::shared_ptr<nixlLibfabricConnection> &conn, uint64_t msg_type);
+    // fi_av_remove of every efa (data rail) entry for the peer.
+    void
+    removeEfaEntries(const std::shared_ptr<nixlLibfabricConnection> &conn);
+    // fi_av_remove of the peer's efa-direct entry, then the close is over.
+    void
+    finishClose(const std::shared_ptr<nixlLibfabricConnection> &conn);
+    // Sleeps for a test delay (see TestDelays).
+    void
+    testDelay(std::chrono::milliseconds ms) const;
+    // Reconnect side: wait for our own close of agent_name to finish.
+    nixl_status_t
+    awaitLocalClose(const std::string &agent_name);
+    // Status for a post to an agent that has no live connection.
+    nixl_status_t
+    missingConnStatus(const std::string &agent_name) const;
+    // Posting token: false if conn is closing (the post must be refused).
+    static bool
+    beginPost(nixlLibfabricConnection &conn);
+    static void
+    endPost(nixlLibfabricConnection &conn);
+    // Body of loadRemoteConnInfo. from_handshake: called from handleHandshake.
+    nixl_status_t
+    loadRemoteConnInfoImpl(const std::string &remote_agent,
+                           const std::string &remote_conn_info,
+                           bool from_handshake);
     // Marks a peer rejected for its protocol version; establishConnection() then fails fast.
     void
     rejectHandshake(const std::string &peer_agent_name, uint16_t peer_proto_ver);

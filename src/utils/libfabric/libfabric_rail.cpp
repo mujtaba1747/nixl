@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <stack>
@@ -418,18 +419,43 @@ DataRequestPool::allocate(nixlLibfabricReq::OpType op_type, uint32_t req_id) {
     return req;
 }
 
+namespace {
+
+// EFA provider error codes (prov/efa/src/efa_errno.h) that mean the remote endpoint is gone or
+// cannot be reached
+bool
+isPeerGoneError(int prov_errno) {
+    switch (prov_errno) {
+    case 8: // REMOTE_ERROR_ABORT: connection reset by the remote peer
+    case 9: // REMOTE_ERROR_BAD_DEST_QPN: the remote QP does not exist
+    case 13: // LOCAL_ERROR_UNRESP_REMOTE: remote no longer responds
+    case 14: // REMOTE_ERROR_UNKNOWN_PEER: remote has no address handle for us
+    case 15: // LOCAL_ERROR_UNREACH_REMOTE: remote never responded
+    case 4113: // PEER_HANDSHAKE: could not post a handshake to the peer
+    case 4124: // ESTABLISHED_RECV_UNRESP
+    case 4126: // UNESTABLISHED_RECV_UNRESP
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
 // Rail Class Implementation
 
 nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
                                      const std::string &provider,
                                      uint16_t id,
-                                     enum fi_hmem_iface runtime)
+                                     enum fi_hmem_iface runtime,
+                                     bool control_only)
     : rail_id(id),
       device_name(device),
       provider_name(provider),
       control_request_pool_(NIXL_LIBFABRIC_CONTROL_REQUESTS_PER_RAIL, id),
       data_request_pool_(NIXL_LIBFABRIC_DATA_REQUESTS_PER_RAIL, id),
       provider_supports_hmem_(false),
+      control_only_(control_only),
       runtime_(runtime) {
     // Initialize all pointers to nullptr
     info = nullptr;
@@ -473,6 +499,16 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
     }
     hints->domain_attr->name = strdup(device_name.c_str());
     hints->domain_attr->threading = FI_THREAD_COMPLETION;
+    if (control_only_) {
+        // efa-direct: two-sided messages between registered host buffers, nothing else.
+        hints->caps = FI_MSG | FI_SOURCE | FI_LOCAL_COMM | FI_REMOTE_COMM;
+        hints->mode = FI_CONTEXT | FI_CONTEXT2;
+        hints->fabric_attr->prov_name = strdup("efa");
+        hints->fabric_attr->name = strdup("efa-direct");
+        hints->domain_attr->mr_mode =
+            FI_MR_LOCAL | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED | FI_MR_PROV_KEY;
+        hints->domain_attr->mr_key_size = 0;
+    }
 
     // The EFA provider accepts FI_MR_DMABUF from libfabric API 1.20 on, so request 1.20
     // where the library provides it and 1.18 elsewhere. The fabric carries the requested
@@ -492,8 +528,24 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
         // Get fabric info for this specific device - first try with FI_HMEM
         int ret = fi_getinfo(requested_api_version, NULL, NULL, 0, hints, &info);
 
-        // If no provider found with FI_HMEM, retry without it
-        if (ret || !info) {
+        if (control_only_) {
+            if (ret || !info) {
+                NIXL_INFO << "No efa-direct endpoint on " << device_name << ": "
+                          << fi_strerror(-ret);
+                throw std::runtime_error("efa-direct not available on " + device_name);
+            }
+            // A control message is one NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE buffer, and
+            // efa-direct sends at most one MTU.
+            if (info->ep_attr->max_msg_size < NIXL_LIBFABRIC_SEND_RECV_BUFFER_SIZE ||
+                info->rx_attr->size < NIXL_LIBFABRIC_RECV_POOL_SIZE) {
+                NIXL_WARN << "efa-direct on " << device_name
+                          << " is too small for NIXL control messages (max_msg_size="
+                          << info->ep_attr->max_msg_size << ", rx_size=" << info->rx_attr->size
+                          << ")";
+                throw std::runtime_error("efa-direct too small on " + device_name);
+            }
+        } else if (ret || !info) {
+            // If no provider found with FI_HMEM, retry without it
             NIXL_INFO << "No provider found with FI_HMEM capability for rail " << rail_id
                       << ", retrying without FI_HMEM";
 
@@ -596,9 +648,31 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
             throw std::runtime_error("fi_ep_bind av failed for rail " + std::to_string(rail_id));
         }
 
+        // Without an EQ the EFA provider abort()s the process on any error in its internal
+        // operations, with nothing logged. With one, it reports them here so we can log the
+        // error before stopping the process (see pollEventQueue()).
+        if (provider_name == "efa" && !control_only_) {
+            struct fi_eq_attr eq_attr = {};
+            eq_attr.wait_obj = FI_WAIT_NONE;
+            ret = fi_eq_open(fabric, &eq_attr, &eq, NULL);
+            if (ret == 0) {
+                ret = fi_ep_bind(endpoint, &eq->fid, 0);
+                if (ret) {
+                    fi_close(&eq->fid);
+                    eq = nullptr;
+                }
+            } else {
+                eq = nullptr;
+            }
+            if (!eq) {
+                NIXL_WARN << "Could not bind an event queue on rail " << rail_id << ": "
+                          << fi_strerror(-ret) << "; provider errors will abort the process";
+            }
+        }
+
         // On runtimes the shm provider cannot serve, disable it so that intra-node
         // transfers stay on the EFA path.
-        if (!shmProviderSupportsRuntime(runtime_)) {
+        if (!control_only_ && !shmProviderSupportsRuntime(runtime_)) {
             const bool shared_memory_permitted = false;
             ret = fi_setopt(&endpoint->fid,
                             FI_OPT_ENDPOINT,
@@ -616,7 +690,7 @@ nixlLibfabricRail::nixlLibfabricRail(const std::string &device,
                       << " (runtime has no shm support)";
         }
 
-        if (provider_name == "efa") {
+        if (provider_name == "efa" && !control_only_) {
             // Disable unsolicited write recv for EFA RDM to reduce CQ overflow likelihood
             const bool use_unsolicited_write_recv = false; // Set to false to disable the feature
             ret = fi_setopt(&endpoint->fid,
@@ -737,6 +811,14 @@ nixlLibfabricRail::cleanup() {
         endpoint = nullptr;
     }
 
+    if (eq) {
+        int ret = fi_close(&eq->fid);
+        if (ret) {
+            NIXL_WARN << "fi_close eq failed for rail " << rail_id << ": " << fi_strerror(-ret);
+        }
+        eq = nullptr;
+    }
+
     // STEP 2: Close CQ after endpoint
     if (cq) {
         NIXL_TRACE << "Closing completion queue for rail " << rail_id;
@@ -814,6 +896,11 @@ nixlLibfabricRail::setXferIdCallback(std::function<void(uint64_t, uint32_t)> cal
 }
 
 void
+nixlLibfabricRail::setCloseCallback(std::function<void(uint64_t, const std::string &)> callback) {
+    closeCallback = std::move(callback);
+}
+
+void
 nixlLibfabricRail::setXferErrorCallback(
     std::function<void(uint16_t, uint32_t, uint32_t)> callback) {
     xferErrorCallback = callback;
@@ -845,6 +932,14 @@ nixlLibfabricRail::progressCompletionQueue() {
     }
     // CQ lock released here - completion is now local data
 
+    // Provider errors land in the EQ during the CQ read above. Look when idle, and now and then
+    // when busy, so a burst of completions cannot hold one off for long.
+    if (eq &&
+        (ret == -FI_EAGAIN ||
+         (eq_poll_tick_.fetch_add(1, std::memory_order_relaxed) & kEqPollEvery) == 0)) {
+        pollEventQueue();
+    }
+
     if (ret < 0 && ret != -FI_EAGAIN) {
         NIXL_ERROR << "fi_cq_readfrom returned error " << ret << " on rail " << rail_id << ": "
                    << fi_strerror(-ret);
@@ -859,7 +954,12 @@ nixlLibfabricRail::progressCompletionQueue() {
                 nixlLibfabricReq *req = findRequestFromContext(err_entry.op_context);
                 if (req && req->in_use) {
                     if (req->completion_callback) {
-                        req->completion_callback(NIXL_ERR_BACKEND);
+                        // A control send whose peer is gone: the close exchange and the
+                        // handshake wait act on this (efa-direct reports the device status).
+                        const bool peer_gone = req->operation_type == nixlLibfabricReq::SEND &&
+                            isPeerGoneError(err_entry.prov_errno);
+                        req->completion_callback(peer_gone ? NIXL_ERR_REMOTE_DISCONNECT :
+                                                             NIXL_ERR_BACKEND);
                     }
                     releaseRequest(req);
                 }
@@ -1127,6 +1227,17 @@ nixlLibfabricRail::processRecvCompletion(struct fi_cq_data_entry *comp, fi_addr_
         } else {
             NIXL_WARN << "No handshake callback set; dropping handshake message";
         }
+    } else if (msg_type == NIXL_LIBFABRIC_MSG_DISCONNECT ||
+               msg_type == NIXL_LIBFABRIC_MSG_DISCONNECT_ACK ||
+               msg_type == NIXL_LIBFABRIC_MSG_DISCONNECT_DONE) {
+        // Like a handshake, a close message names its sender in the payload.
+        if (closeCallback) {
+            std::string payload(static_cast<const char *>(req->buffer), comp->len);
+            closeCallback(msg_type, payload);
+        } else {
+            NIXL_WARN << "No close callback set on rail " << rail_id << "; dropping message type "
+                      << msg_type;
+        }
     } else {
         NIXL_ERROR << "Unknown message type: " << std::hex << msg_type << std::dec;
         result = NIXL_ERR_BACKEND;
@@ -1329,9 +1440,18 @@ nixlLibfabricRail::drainPostQueue() {
     // drain the queue up to configured limit,
     // to ensure requests from other rails do not wait too much time
     size_t post_req_count = 0;
-    while (post_req_count < POST_MAX_BATCH_SIZE && post_ring_.pop(pr)) {
+    auto next = [&]() {
+        if (stalled_post_) {
+            pr = *stalled_post_;
+            stalled_post_.reset();
+            return true;
+        }
+        return post_ring_.pop(pr);
+    };
+    while (post_req_count < POST_MAX_BATCH_SIZE && next()) {
         ++post_req_count;
         int ret = -FI_EAGAIN;
+        unsigned eagain_polls = 0;
 
 #if HAVE_CUDA
         if (pr.is_cuda_vram) {
@@ -1428,8 +1548,20 @@ nixlLibfabricRail::drainPostQueue() {
             }
 
             if (ret == -FI_EAGAIN) {
+                if (++eagain_polls > POST_MAX_EAGAIN_POLLS) {
+                    break;
+                }
                 pollForCompletions();
             }
+        }
+
+        if (ret == -FI_EAGAIN) {
+            // Still refused: leave it (and what queues behind it, in order) for the next round
+            // instead of spinning here. The provider may be waiting for something only another
+            // rail's progress brings, e.g. both sides' first WRITEs to fresh peers wait for
+            // each other's provider handshake, each on a different rail.
+            stalled_post_ = pr;
+            return NIXL_SUCCESS;
         }
 
         if (ret != 0) {
@@ -1918,6 +2050,36 @@ nixlLibfabricRail::insertAddress(const void *addr,
     return NIXL_SUCCESS;
 }
 
+void
+nixlLibfabricRail::pollEventQueue() const {
+    while (true) {
+        uint32_t event = 0;
+        struct fi_eq_entry entry;
+        ssize_t ret = fi_eq_read(eq, &event, &entry, sizeof(entry), 0);
+        if (ret == -FI_EAGAIN) {
+            return;
+        }
+        if (ret != -FI_EAVAIL) {
+            if (ret < 0) {
+                NIXL_WARN << "fi_eq_read failed on rail " << rail_id << ": "
+                          << fi_strerror(static_cast<int>(-ret));
+                return;
+            }
+            continue; // not an error; nothing NIXL listens for
+        }
+        struct fi_eq_err_entry err = {};
+        if (fi_eq_readerr(eq, &err, 0) < 0) {
+            return;
+        }
+        // An error in one of the provider's internal operations (e.g. a handshake trigger).
+        // Without an EQ the provider would have aborted; keep that, but say what happened.
+        NIXL_FATAL << "EFA provider internal error on rail " << rail_id << ": "
+                   << fi_strerror(err.err) << " (EFA prov_errno " << err.prov_errno
+                   << (isPeerGoneError(err.prov_errno) ? ", peer unreachable" : "") << ")";
+    }
+}
+
+
 nixl_status_t
 nixlLibfabricRail::removeAddress(fi_addr_t fi_addr) const {
     if (fi_addr == FI_ADDR_UNSPEC) {
@@ -1940,7 +2102,6 @@ nixlLibfabricRail::removeAddress(fi_addr_t fi_addr) const {
     }
 
     // Clear the mapping so a reused fi_addr is not misattributed to a different peer.
-    // Not reachable yet: cleanupConnection() has no callers; disconnect() never removes AV entries.
     {
         std::unique_lock<std::shared_mutex> lk(src_addr_mutex_);
         if (fi_addr < src_addr_to_agent_.size()) {

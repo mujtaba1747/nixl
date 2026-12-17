@@ -24,6 +24,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <numaif.h>
 
 #include <numa.h>
@@ -227,6 +228,7 @@ nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold)
     NIXL_DEBUG << "Got " << all_devices.size()
                << " network devices from topology for provider=" << selected_provider_name;
 
+
     // Create rails with selected provider - throw on failure
     nixl_status_t rail_status = createRails(all_devices, selected_provider_name);
     if (rail_status != NIXL_SUCCESS) {
@@ -393,7 +395,36 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
         NIXL_ERROR << "Failed to create rails: " << e.what();
         return NIXL_ERR_BACKEND;
     }
+
+    // Control messages go on an efa-direct endpoint on rail 0's device when there is one, so
+    // that releasing a peer's AV entries cannot trip the efa fabric's per-peer message ids
+    // (libfabric_close.cpp). NIXL_LIBFABRIC_CONTROL_RAIL=0 keeps them on rail 0.
+    ctrl_rail_.reset();
+    const char *ctrl_env = getenv("NIXL_LIBFABRIC_CONTROL_RAIL");
+    const bool want_ctrl = !(ctrl_env && std::string(ctrl_env) == "0");
+    if (provider_name == "efa" && want_ctrl) {
+        try {
+            ctrl_rail_ = std::make_unique<nixlLibfabricRail>(
+                efa_devices[0], "efa-direct", nixlLibfabricRail::kControlRailId, runtime_, true);
+            NIXL_INFO << "Control messages use an efa-direct endpoint on " << efa_devices[0];
+        }
+        catch (const std::exception &e) {
+            NIXL_WARN << "No efa-direct control endpoint (" << e.what()
+                      << "); control messages stay on rail 0 and AV cleanup is disabled";
+            ctrl_rail_.reset();
+        }
+    }
     return NIXL_SUCCESS;
+}
+
+nixl_status_t
+nixlLibfabricRailManager::insertControlAddress(const std::array<char, LF_EP_NAME_MAX_LEN> &endpoint,
+                                               uint32_t agent_idx,
+                                               fi_addr_t &fi_addr_out) {
+    if (!ctrl_rail_) {
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+    return ctrl_rail_->insertAddress(endpoint.data(), agent_idx, &fi_addr_out);
 }
 
 size_t
@@ -1048,34 +1079,31 @@ nixlLibfabricRailManager::insertAllAddresses(
 }
 
 nixl_status_t
-nixlLibfabricRailManager::cleanupConnection(const std::vector<fi_addr_t> &fi_addrs_to_remove) {
-    auto &rails = rails_;
-
-    if (fi_addrs_to_remove.size() != rails.size()) {
-        NIXL_ERROR << "Expected " << rails.size() << " fi_addrs, got " << fi_addrs_to_remove.size();
-        return NIXL_ERR_INVALID_PARAM;
-    }
-
-    NIXL_DEBUG << "Cleaning up connection for " << rails.size() << " rails";
-    // Remove addresses from all rails
+nixlLibfabricRailManager::removeAllAddresses(
+    const std::unordered_map<size_t, std::vector<fi_addr_t>> &fi_addrs) {
     nixl_status_t overall_status = NIXL_SUCCESS;
-    for (size_t rail_id = 0; rail_id < rails.size(); ++rail_id) {
-        if (fi_addrs_to_remove[rail_id] != FI_ADDR_UNSPEC) {
-            nixl_status_t status = rails[rail_id]->removeAddress(fi_addrs_to_remove[rail_id]);
-            if (status != NIXL_SUCCESS) {
-                NIXL_ERROR << "Failed to remove address from rail " << rail_id
-                           << ", fi_addr=" << fi_addrs_to_remove[rail_id];
-                overall_status = status;
-                // Continue cleanup for other rails even if one fails
-            } else {
-                NIXL_DEBUG << "Successfully removed address from rail " << rail_id
-                           << ", fi_addr=" << fi_addrs_to_remove[rail_id];
+    std::vector<size_t> order;
+    for (const auto &[rail_id, addrs] : fi_addrs) {
+        order.push_back(rail_id);
+    }
+    std::sort(order.begin(), order.end(), std::greater<size_t>());
+    for (size_t rail_id : order) {
+        const auto &addrs = fi_addrs.at(rail_id);
+        if (rail_id >= rails_.size()) {
+            NIXL_ERROR << "removeAllAddresses: no rail " << rail_id;
+            overall_status = NIXL_ERR_INVALID_PARAM;
+            continue;
+        }
+        for (fi_addr_t fi_addr : addrs) {
+            if (fi_addr == FI_ADDR_UNSPEC || fi_addr == FI_ADDR_NOTAVAIL) {
+                continue;
             }
-        } else {
-            NIXL_DEBUG << "Skipping FI_ADDR_UNSPEC for rail " << rail_id;
+            nixl_status_t status = rails_[rail_id]->removeAddress(fi_addr);
+            if (status != NIXL_SUCCESS && overall_status == NIXL_SUCCESS) {
+                overall_status = status;
+            }
         }
     }
-    NIXL_DEBUG << "Completed cleanup for " << rails.size() << " rails";
     return overall_status;
 }
 
@@ -1107,11 +1135,22 @@ nixlLibfabricRailManager::postControlMessage(
     case ControlMessageType::XFER_ERROR:
         msg_type_value = NIXL_LIBFABRIC_MSG_XFER_ERROR;
         break;
+    case ControlMessageType::DISCONNECT:
+        msg_type_value = NIXL_LIBFABRIC_MSG_DISCONNECT;
+        break;
+    case ControlMessageType::DISCONNECT_ACK:
+        msg_type_value = NIXL_LIBFABRIC_MSG_DISCONNECT_ACK;
+        break;
+    case ControlMessageType::DISCONNECT_DONE:
+        msg_type_value = NIXL_LIBFABRIC_MSG_DISCONNECT_DONE;
+        break;
     default:
         NIXL_ERROR << "Unknown message type";
         return NIXL_ERR_INVALID_PARAM;
     }
-    size_t rail_id = 0; // Use rail 0 for notifications
+    // The rail that allocated the request: the control rail, or rail 0 for peers without one
+    nixlLibfabricRail &rail = railOf(*req);
+    const size_t rail_id = req->rail_id;
     uint32_t xfer_id = req->xfer_id;
     // For control messages, use SEQ_ID 0 since they don't need sequence tracking
     // TODO: Add sequencing for connection establishment workflow.
@@ -1126,14 +1165,13 @@ nixlLibfabricRailManager::postControlMessage(
     NIXL_DEBUG << "Sending control message type " << msg_type_value << " XFER_ID=" << xfer_id
                << " imm_data=" << imm_data << " dest_addr=" << dest_addr << " on rail " << rail_id;
 
-    // Use rail 0 for notifications
-    nixl_status_t status = rails_[rail_id]->postSend(imm_data, dest_addr, req);
+    nixl_status_t status = rail.postSend(imm_data, dest_addr, req);
 
     if (status != NIXL_SUCCESS) {
         NIXL_ERROR << "Failed to send control message type " << static_cast<int>(msg_type)
                    << " on rail " << rail_id;
         // Release the pre-allocated control request back to pool on failure
-        rails_[rail_id]->releaseRequest(req);
+        rail.releaseRequest(req);
         return status;
     }
     return NIXL_SUCCESS;
@@ -1172,6 +1210,16 @@ nixlLibfabricRailManager::progressActiveRails() {
             if (first_error == NIXL_SUCCESS) {
                 first_error = status;
             }
+        }
+    }
+
+    if (ctrl_rail_) {
+        nixl_status_t status = ctrl_rail_->progressCompletionQueue();
+        if (status == NIXL_SUCCESS) {
+            any_completions = true;
+        } else if (status != NIXL_IN_PROG && first_error == NIXL_SUCCESS) {
+            NIXL_ERROR << "Failed to process completions on the control rail";
+            first_error = status;
         }
     }
 
@@ -1268,6 +1316,14 @@ nixlLibfabricRailManager::serializeConnectionInfo(const std::string &user_prefix
     std::string data_prefix = user_prefix + "_data_ep_";
 
     serializeRailEndpoints(ser_des, data_prefix);
+    // After the data rails (nixlSerDes reads in order). One zero byte: no control rail.
+    const std::string ctrl_key = user_prefix + "_ctrl_ep";
+    const char no_ctrl = 0;
+    if (ctrl_rail_) {
+        ser_des.addBuf(ctrl_key.c_str(), ctrl_rail_->ep_name, sizeof(ctrl_rail_->ep_name));
+    } else {
+        ser_des.addBuf(ctrl_key.c_str(), &no_ctrl, sizeof(no_ctrl));
+    }
     str = ser_des.exportStr();
     NIXL_DEBUG << "Connection info serialized with prefix " << user_prefix
                << ", size=" << str.length();
@@ -1279,6 +1335,17 @@ nixlLibfabricRailManager::deserializeConnectionInfo(
     const std::string &user_prefix,
     const std::string &serialized_data,
     std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> &data_endpoints_out) const {
+    std::optional<std::array<char, LF_EP_NAME_MAX_LEN>> ctrl;
+    return deserializeConnectionInfo(user_prefix, serialized_data, data_endpoints_out, ctrl);
+}
+
+nixl_status_t
+nixlLibfabricRailManager::deserializeConnectionInfo(
+    const std::string &user_prefix,
+    const std::string &serialized_data,
+    std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> &data_endpoints_out,
+    std::optional<std::array<char, LF_EP_NAME_MAX_LEN>> &ctrl_endpoint_out) const {
+    ctrl_endpoint_out.reset();
 
     nixlSerDes ser_des;
     const nixl_status_t import_status = ser_des.importStr(serialized_data);
@@ -1295,8 +1362,21 @@ nixlLibfabricRailManager::deserializeConnectionInfo(
         return data_status;
     }
 
+    const std::string ctrl_key = user_prefix + "_ctrl_ep";
+    const ssize_t ctrl_len = ser_des.getBufLen(ctrl_key);
+    if (ctrl_len > 1) {
+        std::array<char, LF_EP_NAME_MAX_LEN> ctrl{};
+        if (ctrl_len > static_cast<ssize_t>(ctrl.size()) ||
+            ser_des.getBuf(ctrl_key, ctrl.data(), ctrl_len) != NIXL_SUCCESS) {
+            NIXL_ERROR << "Malformed control endpoint in connection info";
+            return NIXL_ERR_BACKEND;
+        }
+        ctrl_endpoint_out = ctrl;
+    }
+
     NIXL_DEBUG << "Connection info deserialized with prefix " << user_prefix << ": "
-               << data_endpoints_out.size() << " data endpoints";
+               << data_endpoints_out.size() << " data endpoints"
+               << (ctrl_endpoint_out ? " and a control endpoint" : "");
     return NIXL_SUCCESS;
 }
 

@@ -289,11 +289,43 @@ fi_domain_stub(struct fid_fabric *fabric,
     return 0;
 }
 
+// --- EQ stubs (the rail binds one on EFA) ---
+
+static int
+fi_eq_close_stub(struct fid *fid) {
+    free(fid);
+    return 0;
+}
+
+static struct fi_ops fi_eq_fid_ops_stub {
+    .close = fi_eq_close_stub,
+};
+
+static ssize_t
+fi_eq_read_stub(struct fid_eq *eq, uint32_t *event, void *buf, size_t len, uint64_t flags) {
+    return -FI_EAGAIN;
+}
+
+static fi_ops_eq eq_ops_stub = {
+    .read = fi_eq_read_stub,
+};
+
+static int
+fi_eq_open_stub(struct fid_fabric *fabric,
+                struct fi_eq_attr *attr,
+                struct fid_eq **eq,
+                void *context) {
+    *eq = malloc_zero<fid_eq>();
+    (*eq)->fid.ops = &fi_eq_fid_ops_stub;
+    (*eq)->ops = &eq_ops_stub;
+    return 0;
+}
+
 // --- Fabric stubs ---
 
 static fi_ops_fabric fabric_ops_stub{.domain = fi_domain_stub,
                                      .passive_ep = nullptr,
-                                     .eq_open = nullptr,
+                                     .eq_open = fi_eq_open_stub,
                                      .wait_open = nullptr,
                                      .trywait = nullptr,
                                      .domain2 = nullptr};
